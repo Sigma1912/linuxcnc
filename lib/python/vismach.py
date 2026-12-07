@@ -29,8 +29,6 @@ import sys
 import threading
 import time
 import tkinter
-import time
-import numpy as np
 
 from OpenGL.GL import *
 
@@ -3604,6 +3602,7 @@ class Hud(object):
         self.hud_lines = []
         self.show_tags = []
         self.hide_alls = []
+        self.labels_3d = []
         self.hud_rgba_r = 0
         self.hud_rgba_g = 0.2
         self.hud_rgba_b = 0
@@ -3804,6 +3803,182 @@ class Hud(object):
         for ctrl in self.controls:
             if ctrl.get("initial") is not None:
                 ctrl["write"](ctrl["initial"])
+
+    def add_3d_label(self, text, capture_obj, offset=(45, 35), tag=None,
+                     bg_rgba=None, text_rgb=None, line_rgba=None):
+        """
+        Attaches a 2D HUD callout with a leader line to a 3D Capture() node.
+        Supports live '{hal.pin}' and '{s.attr:.3f}' format expressions.
+        """
+        prefix_cache = _capture_caller_prefixes()
+        tmpl = _compile_hud_template(text, prefix_cache)
+        self.labels_3d.append({
+            "tmpl": tmpl,
+            "capture": capture_obj,
+            "offset": (float(offset[0]), float(offset[1])),
+            "tag": tag,
+            "bg_rgba": bg_rgba,
+            "text_rgb": text_rgb,
+            "line_rgba": line_rgba,
+        })
+
+    def _project_capture_to_screen(self, capture_obj, w, h):
+        """Projects a Capture() eye-space position into 2D pixel coordinates (OpenGL origin bottom-left)."""
+        t = getattr(capture_obj, "t", None)
+        if t is None:
+            return None
+        ex, ey, ez = float(t[3][0]), float(t[3][1]), float(t[3][2])
+        p = _proj_matrix
+        cx = p[0] * ex + p[4] * ey + p[8] * ez + p[12]
+        cy = p[1] * ex + p[5] * ey + p[9] * ez + p[13]
+        cz = p[2] * ex + p[6] * ey + p[10] * ez + p[14]
+        cw = p[3] * ex + p[7] * ey + p[11] * ez + p[15]
+        if cw <= 1e-6:
+            return None
+        ndc_x = cx / cw
+        ndc_y = cy / cw
+        ndc_z = cz / cw
+        if ndc_z < -1.0 or ndc_z > 1.0:
+            return None
+        sx = (ndc_x * 0.5 + 0.5) * float(w)
+        sy = (ndc_y * 0.5 + 0.5) * float(h)
+        return sx, sy
+
+    def _draw_3d_labels(self, w, h, show_list):
+        if not self.labels_3d:
+            return
+
+        cw = self._char_step_x
+        ch_h = self._glyph_h
+        pad_x, pad_y = 5.0, 4.0
+
+        default_bg = (
+            float(self.hud_rgba_r),
+            float(self.hud_rgba_g),
+            float(self.hud_rgba_b),
+            max(0.65, float(self.hud_rgba_a)),
+        )
+        default_txt = (
+            float(self.hud_text_rgb_r),
+            float(self.hud_text_rgb_g),
+            float(self.hud_text_rgb_b),
+            1.0,
+        )
+
+        # Group vertices by RGBA color for minimal draw-call batching
+        solid_batches = {}
+        glyph_batches = {}
+
+        def _norm_rgba(col, fallback, default_alpha=1.0):
+            if col is None:
+                return fallback
+            if len(col) == 3:
+                return (float(col[0]), float(col[1]), float(col[2]), float(default_alpha))
+            return (float(col[0]), float(col[1]), float(col[2]), float(col[3]))
+
+        for item in self.labels_3d:
+            tag = item["tag"]
+            if tag is not None:
+                tag_list = tag if isinstance(tag, list) else [tag]
+                if not any(t in show_list for t in tag_list):
+                    continue
+
+            pt = self._project_capture_to_screen(item["capture"], w, h)
+            if pt is None:
+                continue
+
+            ax, ay = pt
+            if ax < -100.0 or ax > w + 100.0 or ay < -100.0 or ay > h + 100.0:
+                continue
+
+            bg_col = _norm_rgba(item.get("bg_rgba"), default_bg, default_bg[3])
+            txt_col = _norm_rgba(item.get("text_rgb"), default_txt, 1.0)
+            line_col = _norm_rgba(item.get("line_rgba"), txt_col, 1.0)
+
+            raw_text = str(item["tmpl"]())
+            lines = raw_text.split("\n") if raw_text else [""]
+            max_chars = max(len(ln) for ln in lines)
+
+            box_w = max_chars * cw + 2.0 * pad_x
+            box_h = len(lines) * ch_h + 2.0 * pad_y
+
+            ox, oy = item["offset"]
+            bx0 = ax + ox if ox >= 0 else ax + ox - box_w
+            by0 = ay + oy if oy >= 0 else ay + oy - box_h
+            bx0 = max(4.0, min(float(w) - box_w - 4.0, bx0))
+            by0 = max(4.0, min(float(h) - box_h - 4.0, by0))
+            bx1 = bx0 + box_w
+            by1 = by0 + box_h
+
+            ex = max(bx0, min(bx1, ax))
+            ey = max(by0, min(by1, ay))
+
+            line_buf = solid_batches.setdefault(line_col, [])
+            bg_buf = solid_batches.setdefault(bg_col, [])
+            txt_buf = glyph_batches.setdefault(txt_col, [])
+
+            # 1. Leader line (1.5 px wide)
+            dx, dy = ex - ax, ey - ay
+            dist = hypot(dx, dy)
+            if dist > 1.0:
+                nx = (-dy / dist) * 0.75
+                ny = (dx / dist) * 0.75
+                line_buf.extend([
+                    ax - nx, ay - ny, 0.0, 0.0,
+                    ax + nx, ay + ny, 0.0, 0.0,
+                    ex + nx, ey + ny, 0.0, 0.0,
+                    ax - nx, ay - ny, 0.0, 0.0,
+                    ex + nx, ey + ny, 0.0, 0.0,
+                    ex - nx, ey - ny, 0.0, 0.0,
+                ])
+
+            # 2. Target anchor dot on the 3D part (5x5 px)
+            r_dot = 2.5
+            line_buf.extend([
+                ax - r_dot, ay - r_dot, 0.0, 0.0,
+                ax + r_dot, ay - r_dot, 0.0, 0.0,
+                ax + r_dot, ay + r_dot, 0.0, 0.0,
+                ax - r_dot, ay - r_dot, 0.0, 0.0,
+                ax + r_dot, ay + r_dot, 0.0, 0.0,
+                ax - r_dot, ay + r_dot, 0.0, 0.0,
+            ])
+
+            # 3. Label background box
+            bg_buf.extend([
+                bx0, by0, 0.0, 0.0,
+                bx1, by0, 0.0, 0.0,
+                bx1, by1, 0.0, 0.0,
+                bx0, by0, 0.0, 0.0,
+                bx1, by1, 0.0, 0.0,
+                bx0, by1, 0.0, 0.0,
+            ])
+
+            # 4. Text characters
+            ty = by1 - pad_y - ch_h + 2.0
+            for ln in lines:
+                tx = bx0 + pad_x
+                for ch in ln:
+                    code = ord(ch)
+                    if 32 <= code <= 255 and code != 127:
+                        u0 = code / 256.0
+                        u1 = (code + 1) / 256.0
+                        gx0, gy0 = tx, ty
+                        gx1, gy1 = tx + self._glyph_w, ty + self._glyph_h
+                        txt_buf.extend([
+                            gx0, gy0, u0, 1.0,
+                            gx1, gy0, u1, 1.0,
+                            gx1, gy1, u1, 0.0,
+                            gx0, gy0, u0, 1.0,
+                            gx1, gy1, u1, 0.0,
+                            gx0, gy1, u0, 0.0,
+                        ])
+                    tx += cw
+                ty -= ch_h
+
+        if not solid_batches:
+            return
+
+        self._flush_2d_batches(w, h, solid_batches, glyph_batches)
 
     def _flush_2d_batches(self, w, h, solid_batches, glyph_batches):
         """Uploads color-grouped solid quads and text glyphs in one VBO batch and draws them."""
@@ -4053,7 +4228,7 @@ class Hud(object):
                 bw = max(58.0, max(len(o["label"]) for o in opts) * cw + 14.0)
                 min_row_w.append(lbl_w + len(opts) * bw + max(0, len(opts) - 1) * 4.0 + 24.0)
             else:
-                min_row_w.append(lbl_w + 215.0)
+                min_row_w.append(lbl_w + 110.0 + 2.0 * (ch_h + 2.0) + 84.0)
         panel_w = min(max(280.0, max(min_row_w)), float(w) - 16.0)
 
         x0 = 8.0
@@ -4088,11 +4263,20 @@ class Hud(object):
                     ])
                 cur_x += cw
 
-        bg_main = (0.08, 0.10, 0.14, 0.84)
+        if (self.hud_rgba_r, self.hud_rgba_g, self.hud_rgba_b, self.hud_rgba_a) == (0, 0.2, 0, 0.5):
+            bg_main = (0.08, 0.10, 0.14, 0.84)
+        else:
+            bg_main = (float(self.hud_rgba_r), float(self.hud_rgba_g), float(self.hud_rgba_b), max(0.0, float(self.hud_rgba_a)))
         hdr_hovered = (self._hover_ctrl is not None and self._hover_ctrl[0] == "header")
-        bg_hdr = (0.18, 0.24, 0.34, 0.94) if hdr_hovered else (0.13, 0.17, 0.24, 0.92)
-        txt_main = (0.94, 0.96, 0.99, 1.0)
-        txt_dim = (0.75, 0.80, 0.88, 1.0)
+        h_boost = 0.10 if hdr_hovered else 0.05
+        hdr_a = 0.22 if (bg_main[3] <= 0.01 and hdr_hovered) else (0.0 if bg_main[3] <= 0.01 else min(1.0, bg_main[3] + 0.08))
+        bg_hdr = (min(1.0, bg_main[0] + h_boost), min(1.0, bg_main[1] + h_boost + 0.02), min(1.0, bg_main[2] + h_boost + 0.05), hdr_a)
+        if (self.hud_text_rgb_r, self.hud_text_rgb_g, self.hud_text_rgb_b) == (1, 0.8, 0.4):
+            txt_main = (0.94, 0.96, 0.99, 1.0)
+            txt_dim = (0.75, 0.80, 0.88, 1.0)
+        else:
+            txt_main = (float(self.hud_text_rgb_r), float(self.hud_text_rgb_g), float(self.hud_text_rgb_b), 1.0)
+            txt_dim = (txt_main[0] * 0.82, txt_main[1] * 0.82, txt_main[2] * 0.82, 1.0)
 
         # Panel background + collapsible header pinned at bottom (y0 .. y0 + hdr_h)
         _quad(bg_main, x0, y0, x0 + panel_w, y1)
@@ -4112,7 +4296,7 @@ class Hud(object):
                 sub_hover = self._hover_ctrl[2] if hovered else None
 
                 if kind == "badge":
-                    _text(txt_dim, ctrl["label"], x0 + pad_x, ry0 + 4.0)
+                    _text(txt_main, ctrl["label"], x0 + pad_x, ry0 + 4.0)
                     badge_txt, badge_col = "-", (0.25, 0.28, 0.34, 0.85)
                     for cond_fn, st_txt, st_col in ctrl["states"]:
                         if cond_fn():
@@ -4144,7 +4328,7 @@ class Hud(object):
                     total_btns_w = n_opts * btn_w + (n_opts - 1) * gap
                     bx_start = x0 + panel_w - pad_x - total_btns_w
                     label_max_w = max(20.0, bx_start - (x0 + pad_x) - 6.0)
-                    _text(txt_dim, ctrl["label"], x0 + pad_x, ry0 + 4.0, label_max_w)
+                    _text(txt_main, ctrl["label"], x0 + pad_x, ry0 + 4.0, label_max_w)
 
                     for opt_idx, opt in enumerate(opts):
                         ox0 = bx_start + opt_idx * (btn_w + gap)
@@ -4595,7 +4779,7 @@ class Hud(object):
                         val = c[1]() if callable(c[1]) else hal.get_value(c[1])
                         messages += [c[0].format(val)]
             drawtext = self.strs + messages
-            if not drawtext and not self.controls:
+            if not drawtext and not self.labels_3d and not self.controls:
                 return
 
             self._ensure_gl_resources()
@@ -4613,6 +4797,9 @@ class Hud(object):
                     (self.hud_rgba_r, self.hud_rgba_g, self.hud_rgba_b, self.hud_rgba_a),
                     (self.hud_text_rgb_r, self.hud_text_rgb_g, self.hud_text_rgb_b, 1.0),
                 )
+
+            if self.labels_3d:
+                self._draw_3d_labels(w, h, show_list)
 
             if self.controls:
                 self._draw_control_panel(w, h, show_list, top_offset=top_off)
@@ -5056,11 +5243,25 @@ class VismachScene(object):
     def hud(self):
         return self._hud
 
+    def _hud_list(self):
+        if not self._hud:
+            return ()
+        return self._hud if isinstance(self._hud, (list, tuple)) else (self._hud,)
+
     @hud.setter
     def hud(self, value):
-        self._hud = value
-        if value is not None:
-            value.app = self
+        if value in (0, None, False):
+            self._hud = None
+        elif isinstance(value, (list, tuple)):
+            items = [h for h in value if h not in (0, None, False)]
+            for h in items:
+                if hasattr(h, "app"):
+                    h.app = self
+            self._hud = items if items else None
+        else:
+            self._hud = value
+            if hasattr(value, "app"):
+                value.app = self
 
     def _has_backplot(self):
         return bool(
@@ -5266,14 +5467,14 @@ class VismachScene(object):
         return False
 
     def hover_pointer(self, mx, my):
-        """Updates hover state for both the HUD control panel and the 3D orientation gizmo."""
-        hud_chg = self.hud is not None and self.hud.hover_controls(mx, my)
+        """Updates hover state for all HUD control panels and the 3D orientation gizmo."""
+        hud_chg = any(h.hover_controls(mx, my) for h in self._hud_list())
         giz_chg = self.hover_gizmo(mx, my)
         return hud_chg or giz_chg
 
     def press_pointer(self, mx, my, reverse=False):
         """Handles primary pointer press on HUD controls or the 3D orientation gizmo."""
-        if self.hud is not None and self.hud.press_controls(mx, my):
+        if any(h.press_controls(mx, my) for h in reversed(self._hud_list())):
             return True
         if self.click_gizmo(mx, my, reverse=reverse):
             return True
@@ -5281,37 +5482,32 @@ class VismachScene(object):
 
     def drag_pointer(self, mx, my):
         """Handles primary pointer drag when an interactive HUD slider is active."""
-        if self.hud is not None and self.hud.drag_controls(mx, my):
-            return True
-        return False
+        return any(h.drag_controls(mx, my) for h in reversed(self._hud_list()))
 
     def release_pointer(self):
         """Releases any active HUD slider drag or momentary button."""
-        if self.hud is not None and self.hud.release_controls():
-            return True
-        return False
+        return any(h.release_controls() for h in reversed(self._hud_list()))
 
     def scroll_pointer(self, mx, my, delta_steps, zoom_factor=None):
         """Steps a hovered HUD slider on mouse wheel, or zooms the camera otherwise."""
-        if self.hud is not None and self.hud.scroll_controls(mx, my, delta_steps):
+        if any(h.scroll_controls(mx, my, delta_steps) for h in reversed(self._hud_list())):
             return True
         if zoom_factor is not None:
-            self.zoom(zoom_factor)
+            self.zoom(zoom_factor, mx, my)
             return True
         return False
 
     def handle_key(self, keysym, char=""):
         """Forwards key events to an active inline HUD numeric input field."""
-        if self.hud is not None and self.hud.handle_key(keysym, char):
-            return True
-        return False
+        return any(h.handle_key(keysym, char) for h in reversed(self._hud_list()))
 
     def leave_pointer(self):
         """Clears all HUD and gizmo hover highlights when the pointer leaves the viewport."""
         hud_chg = False
-        if self.hud is not None and self.hud._hover_ctrl is not None:
-            self.hud._hover_ctrl = None
-            hud_chg = True
+        for h in self._hud_list():
+            if h._hover_ctrl is not None:
+                h._hover_ctrl = None
+                hud_chg = True
         if hud_chg or self._gizmo_hover is not None:
             self._gizmo_hover = None
             return True
@@ -5367,12 +5563,13 @@ class VismachScene(object):
             _push_matrix(); _translate(0.0, 0.0, 0.72); _gl33.draw_lit(_get_frustum_mesh(0.10, 0.0, 0.24, 16)); _pop_matrix()
             _pop_matrix()
         _pop_matrix(); _proj_matrix[:] = saved; glViewport(0, 0, w, h)
-        if _gl33.hud is not None and self.hud is not None:
+        if _gl33.hud is not None and self._hud_list():
             self._draw_gizmo_labels(w, h, lay, rot)
 
     def _draw_gizmo_labels(self, w, h, lay, rot):
-        self.hud._ensure_gl_resources()
-        if self.hud._tex is None: return
+        hud0 = self._hud_list()[0]
+        hud0._ensure_gl_resources()
+        if hud0._tex is None: return
         glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); glEnable(GL_BLEND)
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE)
         saved = list(_proj_matrix); _proj_matrix[:] = _mat4_ortho(0.0, float(w), 0.0, float(h), -1.0, 1.0)
@@ -5384,9 +5581,9 @@ class VismachScene(object):
         else:
             glBindVertexArray(self._gizmo_vao); glBindBuffer(GL_ARRAY_BUFFER, self._gizmo_vbo)
         _gl33.hud.use(); _gl33.hud.set_mat4("u_proj", _proj_matrix); _gl33.hud.set_int("u_tex", 0); _gl33.hud.set_int("u_use_tex", 1)
-        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, self.hud._tex)
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, hud0._tex)
         def _lbl(txt, lx, ly, sc, rgba):
-            cw, gw, gh = self.hud._char_step_x*sc, self.hud._glyph_w*sc, self.hud._glyph_h*sc
+            cw, gw, gh = hud0._char_step_x*sc, hud0._glyph_w*sc, hud0._glyph_h*sc
             tx, ty, fl = lx - len(txt)*cw*0.5, ly - gh*0.5, []
             for ch in txt:
                 c = ord(ch)
@@ -5607,11 +5804,11 @@ class VismachScene(object):
         self._bp_uploaded = 0
         self._gizmo_vao = None
         self._gizmo_vbo = None
-        if self.hud is not None and self.hud._tex is not None:
-            self.hud._tex = None
-            self.hud._vao = None
-            self.hud._vbo = None
-            self.hud._cached_key = None
+        for _h_it in self._hud_list():
+            _h_it._tex = None
+            _h_it._vao = None
+            _h_it._vbo = None
+            _h_it._cached_key = None
         _gl33.init()
         glDisable(GL_CULL_FACE)
         glDepthFunc(GL_LESS)
@@ -6061,13 +6258,16 @@ class VismachScene(object):
             _mult_matrix(_rows_to_mat4(view2world))
             _mult_matrix(_rows_to_mat4(self.work2view.t))
 
-            if hasattr(self.hud, "draw"):
-                self.hud.draw()
+            for _h_it in self._hud_list():
+                if hasattr(_h_it, "draw"):
+                    _h_it.draw()
 
             self._draw_backplot()
             _pop_matrix()
-        elif hasattr(self.hud, "draw"):
-            self.hud.draw()
+        else:
+            for _h_it in self._hud_list():
+                if hasattr(_h_it, "draw"):
+                    _h_it.draw()
         self._draw_gizmo(w, h)
 
 
@@ -6405,23 +6605,6 @@ class _GL33Canvas(tkinter.Frame):
         self.scene.set_viewangle(lat, lon)
         self.tkRedraw()
 
-    def _on_btn1_motion(self, event):
-        dx = event.x - self._last_mx
-        dy = event.y - self._last_my
-        self._last_mx, self._last_my = event.x, event.y
-        if event.state & 0x0001:
-            self.scene.orbit(dx, dy)
-        else:
-            self.scene.pan(dx, dy, self._vp_h or self.winfo_height())
-        self.tkRedraw()
-
-    def _on_btn2_motion(self, event):
-        dx = event.x - self._last_mx
-        dy = event.y - self._last_my
-        self._last_mx, self._last_my = event.x, event.y
-        self.scene.orbit(dx, dy)
-        self.tkRedraw()
-
     def _zoom(self, factor, mx=None, my=None):
         self.scene.zoom(factor, mx, my)
         self.tkRedraw()
@@ -6497,16 +6680,14 @@ def main(model, tool, work, size=10, hud=0, rotation_vectors=None, lat=0, lon=0,
     vcomp.newpin("plotclear",hal.Type.BOOL,hal.Dir.IN)
     vcomp.ready()
 
-    #there's probably a better way of doing this
     global HUD
     HUD = 0
-    if(hud != 0 and hasattr(hud, "app")):
-            HUD = hud
-                #point our app at the global
-            t.hud = HUD
-
-    t.hud.app = t #HUD needs to know where to draw
-    t.hud._font_size = int(round(t.hud._font_size * hidpi))
+    if hud not in (0, None, False):
+        HUD = hud
+        t.hud = HUD
+    for _h_it in t.scene._hud_list():
+        _h_it.app = t
+        _h_it._font_size = int(round(_h_it._font_size * hidpi))
 
     # need to capture the world coordinate system
     world = Capture()
@@ -6522,8 +6703,9 @@ def main(model, tool, work, size=10, hud=0, rotation_vectors=None, lat=0, lon=0,
 
     t.pack(fill="both", expand=1)
     app.update()
-    if hasattr(t.hud, "apply_initial_values"):
-        t.hud.apply_initial_values()
+    for _h_it in t.scene._hud_list():
+        if hasattr(_h_it, "apply_initial_values"):
+            _h_it.apply_initial_values()
 
     _running = True
 
