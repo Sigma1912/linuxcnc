@@ -4589,6 +4589,8 @@ class VismachScene(object):
         self._bp_uploaded = 0
         self._gizmo_vao = None
         self._gizmo_vbo = None
+        self._clear_hover = False
+        self._plotters = []
 
     @property
     def hud(self):
@@ -4599,6 +4601,12 @@ class VismachScene(object):
         self._hud = value
         if value is not None:
             value.app = self
+
+    def _has_backplot(self):
+        return bool(
+            (self.world2view is not None and self.work2view is not None and self.tool2view is not None)
+            or self.plotdata
+        )
 
     _STANDARD_VIEWS = {
         "iso": (-55.0, -45.0),
@@ -4661,6 +4669,17 @@ class VismachScene(object):
         gs = min(base, max(64, min(w, h) // 3))
         margin = 10
         return w - gs - margin, margin, gs  # gx, gy (OpenGL bottom-left), gs
+
+    def _gizmo_clear_rect(self, w, h):
+        """Returns `(cx0, cy0, cx1, cy1)` in OpenGL bottom-left coords for the lower-right Clear pill, or None."""
+        if not self._has_backplot() or self.hud is None:
+            return None
+        gx, gy, gs = self._gizmo_rect(w, h)
+        pw = max(42.0, gs * 0.36)
+        ph = max(18.0, gs * 0.17)
+        px0 = gx + gs - pw - 2.0
+        py0 = gy + 2.0
+        return (px0, py0, px0 + pw, py0 + ph)
 
     def _proj_pill_rect(self, gx, gy, gs):
         pw = max(40.0, gs * 0.36)
@@ -4732,9 +4751,35 @@ class VismachScene(object):
         changed = (vhit != self._gizmo_hover) or (thit != self._track_hover)
         self._gizmo_hover = vhit
         self._track_hover = thit
+
+        w, h = self.get_viewport_size()
+        px_gl, py_gl = float(mx), float(h) - float(my)
+        clear_rect = self._gizmo_clear_rect(w, h)
+        new_clear_hover = bool(
+            self.show_gizmo
+            and clear_rect is not None
+            and clear_rect[0] <= px_gl <= clear_rect[2]
+            and clear_rect[1] <= py_gl <= clear_rect[3]
+        )
+        if new_clear_hover != self._clear_hover:
+            self._clear_hover = new_clear_hover
+            changed = True
         return changed
 
     def click_gizmo(self, mx, my):
+        if not self.show_gizmo:
+            return False
+        w, h = self.get_viewport_size()
+        px_gl, py_gl = float(mx), float(h) - float(my)
+        clear_rect = self._gizmo_clear_rect(w, h)
+        if (
+            clear_rect is not None
+            and clear_rect[0] <= px_gl <= clear_rect[2]
+            and clear_rect[1] <= py_gl <= clear_rect[3]
+        ):
+            self.plotclear()
+            return True
+
         res = self.hit_test_gizmo(mx, my)
         if res is None:
             return False
@@ -4796,9 +4841,10 @@ class VismachScene(object):
         if self.hud is not None and self.hud._hover_ctrl is not None:
             self.hud._hover_ctrl = None
             hud_chg = True
-        if hud_chg or self._gizmo_hover is not None or self._track_hover is not None:
+        if hud_chg or self._gizmo_hover is not None or self._track_hover is not None or self._clear_hover:
             self._gizmo_hover = None
             self._track_hover = None
+            self._clear_hover = False
             return True
         return False
 
@@ -4913,7 +4959,20 @@ class VismachScene(object):
         _gl33.draw_flat(_gl33.get_unit_pill(pw / max(1.0, ph)))
         _pop_matrix()
 
-        # 3. Labels for tracking arcs and projection pill (using dedicated _gizmo_vao/_gizmo_vbo)
+        # 3. Lower-right Clear backplot rounded pill button
+        clear_rect = self._gizmo_clear_rect(w, h)
+        if clear_rect is not None:
+            cx0, cy0, cx1, cy1 = clear_rect
+            cw_p, ch_p = cx1 - cx0, cy1 - cy0
+            _push_matrix()
+            _load_matrix(_IDENTITY_4X4)
+            _translate((cx0 + cx1) * 0.5, (cy0 + cy1) * 0.5, 0.0)
+            _scale(ch_p, ch_p, 1.0)
+            _gl33.color = [0.72, 0.26, 0.28, 0.95] if self._clear_hover else [0.45, 0.22, 0.24, 0.85]
+            _gl33.draw_flat(_gl33.get_unit_pill(cw_p / max(1.0, ch_p)))
+            _pop_matrix()
+
+        # 4. Labels for tracking arcs, projection pill, and Clear pill
         self.hud._ensure_gl_resources()
         if self.hud._tex is not None:
             if self._gizmo_vao is None:
@@ -4987,6 +5046,26 @@ class VismachScene(object):
             glBufferData(GL_ARRAY_BUFFER, len(raw), raw, GL_STREAM_DRAW)
             _gl33.hud.set_vec4("u_color", 0.96, 0.98, 1.0, 1.0)
             glDrawArrays(GL_TRIANGLES, 0, len(pfloats) // 4)
+
+            # Horizontal centered label for the Clear pill
+            if clear_rect is not None:
+                cx0, cy0, cx1, cy1 = clear_rect
+                cw_p, ch_p = cx1 - cx0, cy1 - cy0
+                clabel = "Clear"
+                ptx = cx0 + (cw_p - len(clabel) * pcw) * 0.5
+                pty = cy0 + (ch_p - pgh) * 0.5 + 1.0
+                cfloats = []
+                for ch in clabel:
+                    u0, u1 = ord(ch) / 256.0, (ord(ch) + 1) / 256.0
+                    cfloats.extend([
+                        ptx, pty, u0, 1.0,  ptx + pgw, pty, u1, 1.0,  ptx + pgw, pty + pgh, u1, 0.0,
+                        ptx, pty, u0, 1.0,  ptx + pgw, pty + pgh, u1, 0.0,  ptx, pty + pgh, u0, 0.0,
+                    ])
+                    ptx += pcw
+                raw = struct.pack("<%df" % len(cfloats), *cfloats)
+                glBufferData(GL_ARRAY_BUFFER, len(raw), raw, GL_STREAM_DRAW)
+                _gl33.hud.set_vec4("u_color", 0.96, 0.98, 1.0, 1.0)
+                glDrawArrays(GL_TRIANGLES, 0, len(cfloats) // 4)
 
             glBindTexture(GL_TEXTURE_2D, 0)
             glBindBuffer(GL_ARRAY_BUFFER, 0)
@@ -5147,6 +5226,12 @@ class VismachScene(object):
         glDrawArrays(GL_LINE_STRIP, 0, count)
         glBindBuffer(GL_ARRAY_BUFFER, 0)
         glBindVertexArray(0)
+
+    def clear_plotters(self):
+        """Clears the backplot history on all Plotter nodes in the scene."""
+        for p in self._plotters:
+            if hasattr(p, "clear"):
+                p.clear()
 
     def render_frame(self, width=None, height=None):
         """Renders one complete frame into the active OpenGL 3.3 Core context."""
