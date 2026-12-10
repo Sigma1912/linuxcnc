@@ -528,6 +528,8 @@ class _GL33Renderer:
         self.hud = None
         self.color = [1.0, 1.0, 1.0, 1.0]
         self.emission = [0.0, 0.0, 0.0]
+        self.selected_node = None
+        self.current_node = None
         self._last_lit_color = None
         self._last_lit_emission = None
         self._last_flat_color = None
@@ -587,6 +589,8 @@ class _GL33Renderer:
             self._last_lit_color = col
             self.lit.set_vec4("u_color", *col)
         em = tuple(self.emission)
+        if self.selected_node is not None and self.current_node is self.selected_node:
+            em = (min(1.0, em[0] + 0.10), min(1.0, em[1] + 0.28), min(1.0, em[2] + 0.52))
         if em != self._last_lit_emission:
             self._last_lit_emission = em
             self.lit.set_vec3("u_emission", *em)
@@ -1007,17 +1011,56 @@ class Collection(object):
             for name in ("apply", "capture", "draw", "traverse", "unapply"):
                 fn = getattr(p, name, None)
                 if fn is not None:
-                    steps.append(fn)
+                    if name == "draw":
+                        steps.append(lambda f=fn, node=p: self._draw_leaf(f, node))
+                    else:
+                        steps.append(fn)
         self._steps = steps
         self._steps_parts = list(self.parts)
         return steps
 
+    @staticmethod
+    def _draw_leaf(draw_fn, node):
+        if getattr(node, "_insp_hidden", False) or getattr(node, "_insp_suppressed", False):
+            return
+        prev = _gl33.current_node
+        _gl33.current_node = node
+        try:
+            draw_fn()
+        finally:
+            _gl33.current_node = prev
+
     def traverse(self):
+        global _has_transparent
+        if getattr(self, "_insp_hidden", False) or getattr(self, "_insp_suppressed", False):
+            return
+        insp_a = getattr(self, "_insp_alpha", 1.0)
+        is_sel = (_gl33.selected_node is self)
+        prev_col = None
+        prev_em = None
+        prev_sel = _gl33.selected_node
+        if insp_a < 1.0:
+            _has_transparent = True
+            prev_col = list(_gl33.color)
+            _gl33.color = [prev_col[0], prev_col[1], prev_col[2], prev_col[3] * insp_a]
+        if is_sel:
+            prev_em = list(_gl33.emission)
+            _gl33.emission = [
+                min(1.0, prev_em[0] + 0.10),
+                min(1.0, prev_em[1] + 0.28),
+                min(1.0, prev_em[2] + 0.52),
+            ]
+            _gl33.selected_node = None
         steps = getattr(self, "_steps", None)
         if steps is None or self._steps_parts != self.parts:
             steps = self._build_steps()
-        for fn in steps:
-            fn()
+        for step in steps:
+            step()
+        if is_sel:
+            _gl33.selected_node = prev_sel
+            _gl33.emission = prev_em
+        if prev_col is not None:
+            _gl33.color = prev_col
 
     def volume(self):
         if hasattr(self, "vol") and self.vol != 0:
@@ -1379,47 +1422,63 @@ class Color(Collection, ArgsBase):
     """Sets RGBA color and optional emissive glow on parts."""
     def __init__(self, *args, **kwargs):
         if len(args) == 2 and not _is_parts_list(args[0]) and _is_parts_list(args[1]):
-            self._legacy_mode = True
-            self._legacy_color = args[0]
-            Collection.__init__(self, args[1])
-            return
+            color, parts = args[0], args[1]
+            prefix = None
+            glow = kwargs.get("glow", 0.0)
+        else:
+            parts = args[0]
+            prefix, rest = _split_comp(args[1:])
+            if not rest:
+                raise TypeError("Color expects (parts, [prefix,] color[, glow])")
+            color = rest[0]
+            glow = rest[1] if len(rest) > 1 else kwargs.get("glow", 0.0)
 
-        self._legacy_mode = False
-        parts = args[0]
         Collection.__init__(self, parts)
-        prefix, rest = _split_comp(args[1:])
-        if not rest:
-            raise TypeError("Color expects (parts, [prefix,] color[, glow])")
-        color = rest[0]
-        glow = rest[1] if len(rest) > 1 else kwargs.get("glow", 0.0)
-
         c_vals = list(color)
         if len(c_vals) == 3:
             c_vals.append(1.0)
-        elif len(c_vals) != 4:
+        elif len(c_vals) == 4:
+            if type(c_vals[3]) is int and c_vals[3] == 0:
+                c_vals[3] = 1.0
+        else:
             raise TypeError("Color expects [R, G, B] or [R, G, B, A]")
 
         ArgsBase.__init__(self, prefix, c_vals[0], c_vals[1], c_vals[2], c_vals[3], glow)
 
+    def get_alpha(self):
+        return float(self.coords()[3])
+
+    def set_alpha(self, alpha):
+        a = max(0.0, min(1.0, float(alpha)))
+        if getattr(self, "_static_vals", None) is not None and len(self._static_vals) >= 4:
+            self._static_vals[3] = a
+        elif getattr(self, "_resolvers", None) is not None and len(self._resolvers) >= 4:
+            self._resolvers[3] = lambda val=a: val
+
     def traverse(self):
-        global _has_transparent
+        if getattr(self, "_insp_hidden", False) or getattr(self, "_insp_suppressed", False):
+            return
+        is_sel = (_gl33.selected_node is self)
+        prev_sel = _gl33.selected_node
         self.apply()
+        if is_sel:
+            _gl33.emission = [
+                min(1.0, _gl33.emission[0] + 0.10),
+                min(1.0, _gl33.emission[1] + 0.28),
+                min(1.0, _gl33.emission[2] + 0.52),
+            ]
+            _gl33.selected_node = None
         try:
             super().traverse()
         finally:
+            if is_sel:
+                _gl33.selected_node = prev_sel
             self.unapply()
 
     def apply(self):
         global _has_transparent
         self._prev_color = list(_gl33.color)
         self._prev_emission = list(_gl33.emission)
-
-        if self._legacy_mode:
-            c = self._legacy_color
-            r, g, b = float(c[0]), float(c[1]), float(c[2])
-            _gl33.color = [r, g, b, 1.0]
-            _gl33.emission = [0.0, 0.0, 0.0]
-            return
 
         r, g, b, a, glow = self.coords()
         r, g, b = float(r), float(g), float(b)
@@ -2366,12 +2425,25 @@ def _mat4_scale_only(sx, sy, sz):
         0.0, 0.0, 0.0, 1.0,
     ]
 
+def _clear_sensor_captures(node):
+    if isinstance(node, Capture):
+        node.sensor_t = None
+        return
+    attached = getattr(node, "_sensor_capture", None)
+    if attached is not None:
+        attached.sensor_t = None
+    for part in getattr(node, "parts", None) or ():
+        _clear_sensor_captures(part)
+
 
 def evaluate_kinematics(node, mat=None):
     """
     Traverses the Vismach scene graph without OpenGL calls and updates all
     Capture.sensor_t matrices via each node's coords() method.
     """
+    if getattr(node, "_insp_suppressed", False):
+        _clear_sensor_captures(node)
+        return
     if mat is None:
         mat = list(_IDENTITY_4X4)
 
@@ -2714,6 +2786,8 @@ class VirtualSensorLoop:
             def _check():
                 if not enable_fn():
                     return False
+                if getattr(a.capture, "sensor_t", None) is None or getattr(b.capture, "sensor_t", None) is None:
+                    return False
                 dx, dy, dz = _capture_local_pos(a.capture, b.capture)
                 hit = (dx * dx + dy * dy + dz * dz) <= r_sum2
                 return (not hit) if invert else hit
@@ -2730,6 +2804,8 @@ class VirtualSensorLoop:
 
             def _check():
                 if not enable_fn():
+                    return False
+                if getattr(a.capture, "sensor_t", None) is None or getattr(b.capture, "sensor_t", None) is None:
                     return False
                 pt[:] = _capture_local_pos(a.capture, b.capture)
                 closest = np.clip(pt, bmin, bmax)
@@ -2750,6 +2826,8 @@ class VirtualSensorLoop:
 
             def _check():
                 if not enable_fn():
+                    return False
+                if getattr(a.capture, "sensor_t", None) is None or getattr(b.capture, "sensor_t", None) is None:
                     return False
                 px, py, pz = _capture_local_pos(a.capture, b.capture)
                 if axis == "x":
@@ -2804,6 +2882,8 @@ class VirtualSensorLoop:
 
             def _check():
                 if not enable_fn():
+                    return False
+                if getattr(a.capture, "sensor_t", None) is None or getattr(b.capture, "sensor_t", None) is None:
                     return False
                 md = _get_sphere_mesh_data()
                 if md is None:
@@ -4535,6 +4615,182 @@ class _XSetWindowAttributes(ctypes.Structure):
         ("cursor", ctypes.c_ulong),
     ]
 
+def _mat4_inv(m):
+    """Inverts a column-major 4x4 matrix; returns None if singular."""
+    inv = [0.0] * 16
+    inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10]
+    inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10]
+    inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9]
+    inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9]
+    inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10]
+    inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10]
+    inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9]
+    inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9]
+    inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6]
+    inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6]
+    inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5]
+    inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5]
+    inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6]
+    inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6]
+    inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5]
+    inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5]
+    det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12]
+    if abs(det) < 1e-18:
+        return None
+    inv_det = 1.0 / det
+    return [v * inv_det for v in inv]
+
+
+def _mat4_transform_pt(m, p):
+    w = m[3]*p[0] + m[7]*p[1] + m[11]*p[2] + m[15]
+    iw = 1.0 / w if abs(w) > 1e-18 else 1.0
+    return (
+        (m[0]*p[0] + m[4]*p[1] + m[8]*p[2] + m[12]) * iw,
+        (m[1]*p[0] + m[5]*p[1] + m[9]*p[2] + m[13]) * iw,
+        (m[2]*p[0] + m[6]*p[1] + m[10]*p[2] + m[14]) * iw,
+    )
+
+
+def _mat4_transform_vec(m, v):
+    return (
+        m[0]*v[0] + m[4]*v[1] + m[8]*v[2],
+        m[1]*v[0] + m[5]*v[1] + m[9]*v[2],
+        m[2]*v[0] + m[6]*v[1] + m[10]*v[2],
+    )
+
+
+def _ray_aabb(ro, rd, bmin, bmax):
+    tmin, tmax = 0.0, 1e30
+    for i in range(3):
+        if abs(rd[i]) < 1e-12:
+            if ro[i] < bmin[i] or ro[i] > bmax[i]:
+                return None
+        else:
+            inv_d = 1.0 / rd[i]
+            t1 = (bmin[i] - ro[i]) * inv_d
+            t2 = (bmax[i] - ro[i]) * inv_d
+            if t1 > t2:
+                t1, t2 = t2, t1
+            tmin = max(tmin, t1)
+            tmax = min(tmax, t2)
+            if tmin > tmax:
+                return None
+    return tmin
+
+def _ray_triangle(ro, rd, v0, v1, v2):
+    """Moller-Trumbore ray-triangle intersection; returns distance t > 0 or None."""
+    e1 = (v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2])
+    e2 = (v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2])
+    h = (rd[1]*e2[2] - rd[2]*e2[1], rd[2]*e2[0] - rd[0]*e2[2], rd[0]*e2[1] - rd[1]*e2[0])
+    det = e1[0]*h[0] + e1[1]*h[1] + e1[2]*h[2]
+    if abs(det) < 1e-10:
+        return None
+    inv_det = 1.0 / det
+    s = (ro[0] - v0[0], ro[1] - v0[1], ro[2] - v0[2])
+    u = (s[0]*h[0] + s[1]*h[1] + s[2]*h[2]) * inv_det
+    if u < 0.0 or u > 1.0:
+        return None
+    q = (s[1]*e1[2] - s[2]*e1[1], s[2]*e1[0] - s[0]*e1[2], s[0]*e1[1] - s[1]*e1[0])
+    v = (rd[0]*q[0] + rd[1]*q[1] + rd[2]*q[2]) * inv_det
+    if v < 0.0 or (u + v) > 1.0:
+        return None
+    t = (e2[0]*q[0] + e2[1]*q[1] + e2[2]*q[2]) * inv_det
+    return t if t > 1e-6 else None
+
+
+def _ray_intersect_node(node, l_ro, l_rd):
+    """Returns local ray hit distance t >= 0 for any primitive or STL/OBJ mesh, or None."""
+    if isinstance(node, Box):
+        x1, y1, z1, x2, y2, z2 = node.coords()
+        return _ray_aabb(l_ro, l_rd, (min(x1, x2), min(y1, y2), min(z1, z2)), (max(x1, x2), max(y1, y2), max(z1, z2)))
+    if isinstance(node, Sphere):
+        x, y, z, r = node.coords()
+        r = abs(r)
+        return _ray_aabb(l_ro, l_rd, (x - r, y - r, z - r), (x + r, y + r, z + r))
+    if isinstance(node, CylinderX):
+        x1, r1, x2, r2 = node.coords()
+        r = max(abs(r1), abs(r2))
+        return _ray_aabb(l_ro, l_rd, (min(x1, x2), -r, -r), (max(x1, x2), r, r))
+    if isinstance(node, CylinderY):
+        y1, r1, y2, r2 = node.coords()
+        r = max(abs(r1), abs(r2))
+        return _ray_aabb(l_ro, l_rd, (-r, min(y1, y2), -r), (r, max(y1, y2), r))
+    if isinstance(node, CylinderZ):
+        z1, r1, z2, r2 = node.coords()
+        r = max(abs(r1), abs(r2))
+        return _ray_aabb(l_ro, l_rd, (-r, -r, min(z1, z2)), (r, r, max(z1, z2)))
+    if isinstance(node, CylindricalTool):
+        length, dia, z_base = node.coords()
+        r = abs(dia) * 0.5
+        z1, z2 = z_base - length, z_base
+        return _ray_aabb(l_ro, l_rd, (-r, -r, min(z1, z2)), (r, r, max(z1, z2)))
+    if isinstance(node, _MeshBase):
+        vbo = getattr(node, "_vbo_mesh", None)
+        if vbo is None or getattr(vbo, "aabb", None) is None:
+            return None
+        (x0, x1), (y0, y1), (z0, z1) = vbo.aabb
+        if _ray_aabb(l_ro, l_rd, (x0, y0, z0), (x1, y1, z1)) is None:
+            return None
+        tris = getattr(node, "_cached_pick_tris", None)
+        stamp = getattr(node, "_source_stamp", None)
+        if tris is None or tris[0] != stamp:
+            fl = node._pending_floats or node._build_floats(node._filename, node._data)
+            if not fl:
+                return None
+            pts = [(fl[i], fl[i + 1], fl[i + 2]) for i in range(0, len(fl), 6)]
+            tris = (stamp, [(pts[i], pts[i + 1], pts[i + 2]) for i in range(0, len(pts) - 2, 3)])
+            node._cached_pick_tris = tris
+        best_t = None
+        for v0, v1, v2 in tris[1]:
+            t = _ray_triangle(l_ro, l_rd, v0, v1, v2)
+            if t is not None and (best_t is None or t < best_t):
+                best_t = t
+        return best_t
+    if isinstance(node, Coords):
+        vals = node.coords()
+        stretch, r = float(vals[-2]), float(vals[-1])
+        length = abs(50.0 * stretch)
+        pad = max(abs(r) * 4.0, length * 0.08, 12.0)
+        if node._mode == "origin":
+            shafts = (
+                ((-pad, -pad, -pad), (length + pad, pad, pad)),
+                ((-pad, -pad, -pad), (pad, length + pad, pad)),
+                ((-pad, -pad, -pad), (pad, pad, length + pad)),
+            )
+            hits = [_ray_aabb(l_ro, l_rd, b0, b1) for b0, b1 in shafts]
+            valid = [t for t in hits if t is not None]
+            return min(valid) if valid else None
+        ox, oy, oz = float(vals[0]), float(vals[1]), float(vals[2])
+        span = length + pad
+        return _ray_aabb(l_ro, l_rd, (ox - span, oy - span, oz - span), (ox + span, oy + span, oz + span))
+    if isinstance(node, (Grid, Plane)):
+        vals = node.coords()
+        s = abs(float(vals[-1]))
+        pad = max(s * 0.02, 4.0)
+        if node._mode == "xy":
+            return _ray_aabb(l_ro, l_rd, (-s, -s, -pad), (s, s, pad))
+        ox, oy, oz = float(vals[0]), float(vals[1]), float(vals[2])
+        if node._mode == "normal":
+            nx, ny, nz = float(vals[3]), float(vals[4]), float(vals[5])
+            _, angle, axis = _polar3((nx, ny, nz))
+            m_loc = _mat4_mul(_mat4_translate_only(ox, oy, oz), _mat4_rotate_only(angle, *axis))
+        else:
+            xx, xy, xz = float(vals[3]), float(vals[4]), float(vals[5])
+            zx, zy, zz = float(vals[6]), float(vals[7]), float(vals[8])
+            yx, yy, yz = _cross3((zx, zy, zz), (xx, xy, xz))
+            m_loc = [
+                xx, xy, xz, 0.0,
+                yx, yy, yz, 0.0,
+                zx, zy, zz, 0.0,
+                ox, oy, oz, 1.0,
+            ]
+        inv_loc = _mat4_inv(m_loc)
+        if inv_loc is None:
+            return None
+        p_ro = _mat4_transform_pt(inv_loc, l_ro)
+        p_rd = _mat4_transform_vec(inv_loc, l_rd)
+        return _ray_aabb(p_ro, p_rd, (-s, -s, -pad), (s, s, pad))
+    return None
 
 class VismachScene(object):
     """
@@ -4591,6 +4847,18 @@ class VismachScene(object):
         self._gizmo_vbo = None
         self._clear_hover = False
         self._plotters = []
+        self._inspector = None
+        self._node_names = {}
+        self._insp_rects = []
+        self._insp_vao = None
+        self._insp_vbo = None
+        self._insp_grid_cache = None
+        self._insp_dragging = False
+        self._insp_expanded = set()
+        self._insp_tree_scroll = 0
+        self._insp_tree_rects = []
+        self._insp_ctx_menu = None      # {"node": node, "x": float, "y": float, "rects": [...]}
+        self._insp_show_grid = False
 
     @property
     def hud(self):
@@ -4801,27 +5069,46 @@ class VismachScene(object):
         return hud_chg or giz_chg
 
     def press_pointer(self, mx, my):
-        """Handles primary pointer press on HUD controls or the 3D orientation gizmo."""
-        if self.hud is not None and self.hud.press_controls(mx, my):
+        if self.press_inspector(mx, my):
             return True
         if self.click_gizmo(mx, my):
             return True
+        if self.hud is not None and self.hud.press_controls(mx, my):
+            return True
         return False
 
+    def right_click_pointer(self, mx, my):
+        """Opens the CAD tree context menu when right-clicking a row in the Scene Inspector tree."""
+        return self.right_click_inspector(mx, my)
+
+    def double_click_pointer(self, mx, my):
+        """Triggers Scene Inspector ray-picking on left double-click (unless clicking UI controls)."""
+        if self.press_inspector(mx, my):
+            return True
+        if self.hit_test_gizmo(mx, my) is not None:
+            return False
+        if self.hud is not None and self.hud.hit_test_controls(mx, my) is not None:
+            return False
+        return self.pick_scene(mx, my)
+
     def drag_pointer(self, mx, my):
-        """Handles primary pointer drag when an interactive HUD slider is active."""
+        if self.drag_inspector(mx):
+            return True
         if self.hud is not None and self.hud.drag_controls(mx, my):
             return True
         return False
 
     def release_pointer(self):
-        """Releases any active HUD slider drag or momentary button."""
+        if self.release_inspector():
+            return True
         if self.hud is not None and self.hud.release_controls():
             return True
         return False
 
     def scroll_pointer(self, mx, my, delta_steps, zoom_factor=None):
-        """Steps a hovered HUD slider on mouse wheel, or zooms the camera otherwise."""
+        """Scrolls the Scene Inspector tree, steps a hovered HUD slider, or zooms the camera."""
+        if self.scroll_inspector(mx, my, delta_steps):
+            return True
         if self.hud is not None and self.hud.scroll_controls(mx, my, delta_steps):
             return True
         if zoom_factor is not None:
@@ -5150,6 +5437,10 @@ class VismachScene(object):
         self._bp_uploaded = 0
         self._gizmo_vao = None
         self._gizmo_vbo = None
+        self._insp_vao = None
+        self._insp_vbo = None
+        self._insp_grid_cache = None
+        self._insp_ctx_menu = None
         if self.hud is not None and self.hud._tex is not None:
             self.hud._tex = None
             self.hud._vao = None
@@ -5232,6 +5523,681 @@ class VismachScene(object):
         for p in self._plotters:
             if hasattr(p, "clear"):
                 p.clear()
+
+    def _format_node_name(self, node):
+        var_name = getattr(self, "_node_names", {}).get(id(node))
+        cls_name = type(node).__name__
+        if var_name:
+            return "%s (%s)" % (var_name, cls_name)
+        if getattr(node, "_filename", None):
+            return "%s (%s)" % (os.path.basename(node._filename), cls_name)
+        return cls_name
+
+    def pick_scene(self, mx, my):
+        """Casts a ray from screen (mx, my) into self.model and selects the closest hit."""
+        w, h = self.get_viewport_size()
+        if w <= 1 or h <= 1 or self.model is None:
+            self._inspector = None
+            self._insp_rects = []
+            return False
+        proj, view = self.compute_camera_matrices(w, h)
+        inv_vp = _mat4_inv(_mat4_mul(proj, view))
+        if inv_vp is None:
+            return False
+        ndc_x = (2.0 * float(mx) / float(w)) - 1.0
+        ndc_y = 1.0 - (2.0 * float(my) / float(h))
+        p_near = _mat4_transform_pt(inv_vp, (ndc_x, ndc_y, -1.0))
+        p_far = _mat4_transform_pt(inv_vp, (ndc_x, ndc_y, 1.0))
+        rd = (p_far[0] - p_near[0], p_far[1] - p_near[1], p_far[2] - p_near[2])
+        rlen = hypot(rd[0], rd[1], rd[2])
+        if rlen < 1e-12:
+            return False
+        rd = (rd[0] / rlen, rd[1] / rlen, rd[2] / rlen)
+
+        best = [1e30, None]
+
+        def _walk(node, chain):
+            if node is None or isinstance(node, (HalLine, Capture)):
+                return
+            if getattr(node, "_insp_hidden", False) or getattr(node, "_insp_suppressed", False):
+                return
+            if isinstance(node, Show):
+                const, var, sc_true, sc_false = node.coords()
+                if (sc_true if const == var else sc_false) == 0:
+                    return
+            pushed = False
+            if hasattr(node, "apply"):
+                node.apply()
+                pushed = True
+            cur_chain = chain + [node]
+            m_world = list(_current_matrix())
+            inv_m = _mat4_inv(m_world)
+            if inv_m is not None:
+                l_ro = _mat4_transform_pt(inv_m, p_near)
+                l_rd = _mat4_transform_vec(inv_m, rd)
+                t_local = _ray_intersect_node(node, l_ro, l_rd)
+                if t_local is not None:
+                    hit_local = (l_ro[0] + l_rd[0]*t_local, l_ro[1] + l_rd[1]*t_local, l_ro[2] + l_rd[2]*t_local)
+                    hit_world = _mat4_transform_pt(m_world, hit_local)
+                    dist = hypot(hit_world[0] - p_near[0], hit_world[1] - p_near[1], hit_world[2] - p_near[2])
+                    if dist < best[0]:
+                        best[0] = dist
+                        best[1] = {"node": node, "chain": cur_chain}
+            parts = getattr(node, "parts", None)
+            if parts:
+                for child in parts:
+                    _walk(child, cur_chain)
+            if pushed and hasattr(node, "unapply"):
+                node.unapply()
+
+        _push_matrix()
+        _load_matrix(_IDENTITY_4X4)
+        _walk(self.model, [])
+        _pop_matrix()
+
+        self._inspector = best[1]
+        self._insp_ctx_menu = None
+        if best[1] is None:
+            self._insp_rects = []
+            self._insp_tree_rects = []
+        else:
+            for anc in best[1]["chain"][:-1]:
+                self._insp_expanded.add(id(anc))
+        return True
+
+    def _resolve_alpha_target(self, node, chain=None):
+        """Finds the Color node (self, ancestor, or child) controlling `node`'s opacity, or `node` itself."""
+        if isinstance(node, Color):
+            return node
+        if chain is None:
+            chain = self._build_chain_to_node(node) or []
+        for anc in reversed(chain):
+            if isinstance(anc, Color):
+                return anc
+        for ch in getattr(node, "parts", None) or ():
+            if isinstance(ch, Color):
+                return ch
+        return node
+
+    def _get_node_alpha(self, node, chain=None):
+        tgt = self._resolve_alpha_target(node, chain)
+        if isinstance(tgt, Color):
+            return tgt.get_alpha()
+        return float(getattr(tgt, "_insp_alpha", 1.0))
+
+    def _set_node_alpha(self, node, alpha, chain=None):
+        a = max(0.0, min(1.0, float(alpha)))
+        tgt = self._resolve_alpha_target(node, chain)
+        if isinstance(tgt, Color):
+            if not hasattr(tgt, "_insp_orig_alpha"):
+                tgt._insp_orig_alpha = tgt.get_alpha()
+            tgt.set_alpha(a)
+        else:
+            if not hasattr(tgt, "_insp_orig_alpha"):
+                tgt._insp_orig_alpha = float(getattr(tgt, "_insp_alpha", 1.0))
+            tgt._insp_alpha = a
+
+    def _reset_node_alpha(self, node, chain=None):
+        tgt = self._resolve_alpha_target(node, chain)
+        orig = getattr(tgt, "_insp_orig_alpha", 1.0)
+        if isinstance(tgt, Color):
+            tgt.set_alpha(orig)
+        else:
+            tgt._insp_alpha = orig
+
+    def _node_supports_alpha(self, node):
+        """True if `node` has a Color target (self, ancestor, or child) or is a drawable leaf."""
+        tgt = self._resolve_alpha_target(node)
+        if isinstance(tgt, Color):
+            return True
+        return not getattr(node, "parts", None)
+
+    def _update_ctx_slider_at(self, mx):
+        menu = self._insp_ctx_menu
+        if menu is None:
+            return False
+        for act, (x0, _y0, x1, _y1) in menu.get("rects", []):
+            if act == "alpha_slider" and x1 > x0:
+                t = (float(mx) - x0) / (x1 - x0)
+                self._set_node_alpha(menu["node"], t)
+                return True
+        return False
+
+    def press_inspector(self, mx, my):
+        if not self._inspector:
+            return False
+        _, h = self.get_viewport_size()
+        px_gl, py_gl = float(mx), float(h) - float(my)
+
+        # 1. Right-click context menu (Hide/Show, Suppress/Unsuppress, Alpha slider, Reset Alpha)
+        menu = self._insp_ctx_menu
+        if menu is not None:
+            for act, (x0, y0, x1, y1) in menu.get("rects", []):
+                if x0 <= px_gl <= x1 and y0 <= py_gl <= y1:
+                    t_node = menu["node"]
+                    if act == "toggle_hide":
+                        t_node._insp_hidden = not getattr(t_node, "_insp_hidden", False)
+                        self._insp_ctx_menu = None
+                    elif act == "toggle_suppress":
+                        t_node._insp_suppressed = not getattr(t_node, "_insp_suppressed", False)
+                        self._insp_ctx_menu = None
+                    elif act == "alpha_slider":
+                        self._insp_dragging = True
+                        self._update_ctx_slider_at(px_gl)
+                    elif act == "reset_alpha":
+                        self._reset_node_alpha(t_node)
+                        self._insp_ctx_menu = None
+                    return True
+            self._insp_ctx_menu = None
+            return True
+
+        # 2. CAD tree header & row clicks ([Grid] toggle, [+]/[-] toggle, or row select)
+        for kind, target, (x0, y0, x1, y1) in reversed(self._insp_tree_rects):
+            if x0 <= px_gl <= x1 and y0 <= py_gl <= y1:
+                if kind == "toggle_grid":
+                    self._insp_show_grid = not getattr(self, "_insp_show_grid", False)
+                elif kind == "toggle_exp":
+                    nid = id(target)
+                    if nid in self._insp_expanded:
+                        self._insp_expanded.remove(nid)
+                    else:
+                        self._insp_expanded.add(nid)
+                elif kind == "select":
+                    chain = self._build_chain_to_node(target)
+                    if chain:
+                        self._inspector = {"node": target, "chain": chain}
+                return True
+
+        # 3. 3D floating callout card ([x] close button)
+        for action, (x0, y0, x1, y1) in reversed(self._insp_rects):
+            if x0 <= px_gl <= x1 and y0 <= py_gl <= y1:
+                if action == "close":
+                    self._inspector = None
+                    self._insp_rects = []
+                    self._insp_tree_rects = []
+                    self._insp_ctx_menu = None
+                    self._insp_dragging = False
+                return True
+        return False
+
+    def drag_inspector(self, mx):
+        if getattr(self, "_insp_dragging", False) and self._insp_ctx_menu is not None:
+            return self._update_ctx_slider_at(float(mx))
+        return False
+
+    def release_inspector(self):
+        if getattr(self, "_insp_dragging", False):
+            self._insp_dragging = False
+            return True
+        return False
+
+    def _draw_inspector_tree(self, w, h):
+        if self.hud is None or not self._inspector:
+            self._insp_tree_rects = []
+            self._insp_tree_box = None
+            return
+        cw, ch_h = self.hud._char_step_x, self.hud._glyph_h
+        pad_x, pad_y = 6.0, 5.0
+        row_h = ch_h + 4.0
+
+        # Position cleanly between top HUD text and bottom HUD control panel
+        top_y = float(h) - 8.0
+        if getattr(self.hud, "hud_lines", None) or getattr(self.hud, "strs", None):
+            top_y -= max(0.0, float(len(self.hud.hud_lines) + len(self.hud.strs)) * ch_h + 14.0)
+        bot_y = 8.0
+        if getattr(self.hud, "controls", None):
+            bot_y += (ch_h + 14.0) if self.hud.panel_collapsed else min(
+                float(h) * 0.42, float(len(self.hud.controls) * (ch_h + 11.0) + ch_h + 20.0)
+            )
+        if top_y - bot_y < row_h * 3.0:
+            top_y = float(h) - 8.0
+
+        rows = self._iter_inspector_tree()
+        max_vis = max(1, int((y1_tmp := max(bot_y + row_h * 3.0, top_y)) - max(8.0, bot_y) - row_h - 2.0 * pad_y) // int(row_h))
+        max_scroll = max(0, len(rows) - max_vis)
+        self._insp_tree_scroll = min(self._insp_tree_scroll, max_scroll)
+        vis_rows = rows[self._insp_tree_scroll:self._insp_tree_scroll + max_vis]
+
+        # Auto-size width to fit the widest visible row without clipping
+        needed_w = 190.0
+        for rnode, depth, _has_ch, _is_exp in vis_rows:
+            lbl = self._format_node_name(rnode)
+            if getattr(rnode, "_insp_suppressed", False):
+                lbl += " [S]"
+            elif getattr(rnode, "_insp_hidden", False):
+                lbl += " [H]"
+            row_w = 2.0 * pad_x + min(depth, 8) * (cw * 1.4) + (len(lbl) + 4.0) * cw
+            if row_w > needed_w:
+                needed_w = row_w
+
+        tree_w = min(max(230.0, needed_w), max(230.0, float(w) * 0.45))
+        x0, x1 = 8.0, 8.0 + tree_w
+        y0, y1 = max(8.0, bot_y), y1_tmp
+        self._insp_tree_box = (x0, y0, x1, y1)
+
+        solid_batches, glyph_batches, trects = {}, {}, []
+
+        def _quad(batches, col, qx0, qy0, qx1, qy1):
+            batches.setdefault(col, []).extend([
+                qx0, qy0, 0.0, 0.0, qx1, qy0, 0.0, 0.0, qx1, qy1, 0.0, 0.0,
+                qx0, qy0, 0.0, 0.0, qx1, qy1, 0.0, 0.0, qx0, qy1, 0.0, 0.0,
+            ])
+
+        def _text(batches, col, s_txt, tx, ty, max_w=None):
+            buf = batches.setdefault(col, [])
+            cx = tx
+            for ch in str(s_txt):
+                if max_w is not None and (cx + cw - tx) > max_w:
+                    break
+                code = ord(ch)
+                if 32 <= code <= 255 and code != 127:
+                    u0, u1 = code / 256.0, (code + 1) / 256.0
+                    buf.extend([
+                        cx, ty, u0, 1.0, cx + self.hud._glyph_w, ty, u1, 1.0, cx + self.hud._glyph_w, ty + ch_h, u1, 0.0,
+                        cx, ty, u0, 1.0, cx + self.hud._glyph_w, ty + ch_h, u1, 0.0, cx, ty + ch_h, u0, 0.0,
+                    ])
+                cx += cw
+
+        # Header bar: "Scene Tree" title + [Grid] toggle button
+        hdr_y0 = y1 - row_h - 2.0
+        _quad(solid_batches, (0.08, 0.10, 0.14, 0.88), x0, y0, x1, y1)
+        _quad(solid_batches, (0.14, 0.19, 0.27, 0.96), x0, hdr_y0, x1, y1)
+        _text(glyph_batches, (0.92, 0.96, 1.0, 1.0), "Scene Tree", x0 + pad_x, y1 - row_h + 1.0)
+
+        grid_on = getattr(self, "_insp_show_grid", False)
+        g_lbl = "[Grid]"
+        gw = len(g_lbl) * cw + 6.0
+        gx1 = x1 - pad_x
+        gx0 = gx1 - gw
+        g_bg = (0.24, 0.50, 0.78, 0.96) if grid_on else (0.20, 0.25, 0.34, 0.92)
+        _quad(solid_batches, g_bg, gx0, hdr_y0 + 1.0, gx1, y1 - 1.0)
+        _text(glyph_batches, (0.96, 0.98, 1.0, 1.0), g_lbl, gx0 + 3.0, y1 - row_h + 1.0)
+        trects.append(("toggle_grid", None, (gx0, hdr_y0 + 1.0, gx1, y1 - 1.0)))
+
+        sel_node = self._inspector["node"]
+        cur_y1 = y1 - row_h - 4.0
+        for rnode, depth, has_ch, is_exp in vis_rows:
+            ry1 = cur_y1
+            ry0 = ry1 - row_h
+            cur_y1 = ry0
+            is_sel = (rnode is sel_node)
+            is_sup = getattr(rnode, "_insp_suppressed", False)
+            is_hid = getattr(rnode, "_insp_hidden", False)
+
+            if is_sel:
+                _quad(solid_batches, (0.18, 0.36, 0.56, 0.94), x0 + 2.0, ry0, x1 - 2.0, ry1)
+
+            indent = x0 + pad_x + min(depth, 8) * (cw * 1.4)
+            if has_ch:
+                glyph = "[-]" if is_exp else "[+]"
+                _text(glyph_batches, (0.65, 0.82, 0.98, 1.0), glyph, indent, ry0 + 2.0)
+                trects.append(("toggle_exp", rnode, (indent - 2.0, ry0, indent + cw * 3.2, ry1)))
+            lbl_x = indent + cw * 3.5
+            lbl = self._format_node_name(rnode)
+            if is_sup:
+                lbl += " [S]"
+                tcol = (0.52, 0.55, 0.60, 0.85)
+            elif is_hid:
+                lbl += " [H]"
+                tcol = (0.60, 0.65, 0.72, 0.90)
+            else:
+                tcol = (1.0, 1.0, 1.0, 1.0) if is_sel else (0.86, 0.90, 0.96, 1.0)
+            _text(glyph_batches, tcol, lbl, lbl_x, ry0 + 2.0, max_w=(x1 - pad_x - lbl_x))
+            trects.append(("select", rnode, (lbl_x - 2.0, ry0, x1 - 2.0, ry1)))
+
+        self._insp_tree_rects = trects
+
+        glDisable(GL_DEPTH_TEST)
+        glEnable(GL_BLEND)
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE)
+        try:
+            # Flush tree first so the context menu renders cleanly on top of all tree text
+            self.hud._flush_2d_batches(w, h, solid_batches, glyph_batches)
+
+            menu = self._insp_ctx_menu
+            if menu is not None:
+                m_solid, m_glyph = {}, {}
+                mnode = menu["node"]
+                items = [
+                    ("toggle_hide", "Show" if getattr(mnode, "_insp_hidden", False) else "Hide"),
+                    ("toggle_suppress", "Unsuppress" if getattr(mnode, "_insp_suppressed", False) else "Suppress"),
+                ]
+                if self._node_supports_alpha(mnode):
+                    alpha_val = self._get_node_alpha(mnode)
+                    items.append(("alpha_slider", "Alpha:          %4.2f" % alpha_val))
+                    tgt = self._resolve_alpha_target(mnode)
+                    if hasattr(tgt, "_insp_orig_alpha") and abs(alpha_val - tgt._insp_orig_alpha) > 1e-4:
+                        items.append(("reset_alpha", "Reset Alpha"))
+
+                mw = max(len(t) for _, t in items) * cw + 2.0 * pad_x + 16.0
+                mh = len(items) * row_h + 2.0 * pad_y
+                mx0 = max(6.0, min(float(w) - mw - 6.0, menu["x"]))
+                my1 = max(mh + 6.0, min(float(h) - 6.0, menu["y"]))
+                my0 = my1 - mh
+
+                # Drop shadow + border + opaque menu surface
+                _quad(m_solid, (0.0, 0.0, 0.0, 0.55), mx0 + 3.0, my0 - 3.0, mx0 + mw + 3.0, my1 - 3.0)
+                _quad(m_solid, (0.38, 0.65, 0.95, 1.0), mx0 - 1.0, my0 - 1.0, mx0 + mw + 1.0, my1 + 1.0)
+                _quad(m_solid, (0.13, 0.17, 0.25, 0.99), mx0, my0, mx0 + mw, my1)
+
+                mrects = []
+                iy1 = my1 - pad_y
+                for act, txt in items:
+                    iy0 = iy1 - row_h
+                    if act == "alpha_slider":
+                        lbl_txt = "Alpha:"
+                        val_txt = "%4.2f" % alpha_val
+                        _text(m_glyph, (0.86, 0.90, 0.96, 1.0), lbl_txt, mx0 + pad_x + 2.0, iy0 + 2.0)
+                        sx0 = mx0 + pad_x + 2.0 + len(lbl_txt) * cw + 6.0
+                        sx1 = mx0 + mw - pad_x - 2.0 - len(val_txt) * cw - 6.0
+                        sy_mid = 0.5 * (iy0 + iy1)
+                        _quad(m_solid, (0.24, 0.29, 0.38, 1.0), sx0, sy_mid - 2.5, sx1, sy_mid + 2.5)
+                        knob_x = sx0 + alpha_val * max(1.0, sx1 - sx0)
+                        _quad(m_solid, (0.35, 0.80, 1.0, 1.0), sx0, sy_mid - 2.5, knob_x, sy_mid + 2.5)
+                        _quad(m_solid, (0.96, 0.98, 1.0, 1.0), knob_x - 3.0, iy0 + 2.0, knob_x + 3.0, iy1 - 2.0)
+                        _text(m_glyph, (0.96, 0.98, 1.0, 1.0), val_txt, sx1 + 6.0, iy0 + 2.0)
+                        mrects.append(("alpha_slider", (sx0 - 4.0, iy0, sx1 + 4.0, iy1)))
+                    else:
+                        _text(m_glyph, (0.96, 0.98, 1.0, 1.0), txt, mx0 + pad_x + 2.0, iy0 + 2.0)
+                        mrects.append((act, (mx0 + 2.0, iy0, mx0 + mw - 2.0, iy1)))
+                    iy1 = iy0
+                menu["rects"] = mrects
+                self.hud._flush_2d_batches(w, h, m_solid, m_glyph)
+
+        finally:
+            glDisable(GL_BLEND)
+            glEnable(GL_DEPTH_TEST)
+
+    def _is_tree_visible_node(self, node, is_root=False):
+        if node is None or isinstance(node, (Capture, HalLine)):
+            return False
+        if is_root or id(node) in self._node_names:
+            return True
+        return not getattr(node, "parts", None)
+
+    def _collect_named_children(self, node):
+        """Flattens anonymous wrapper nodes so only named assemblies and leaf parts appear."""
+        out = []
+        for child in getattr(node, "parts", None) or ():
+            if self._is_tree_visible_node(child):
+                out.append(child)
+            else:
+                out.extend(self._collect_named_children(child))
+        return out
+
+    def _build_chain_to_node(self, target):
+        """Finds the full ancestor transform chain from self.model down to `target`."""
+        def _dfs(cur, chain):
+            nxt = chain + [cur]
+            if cur is target:
+                return nxt
+            for ch in getattr(cur, "parts", None) or ():
+                res = _dfs(ch, nxt)
+                if res is not None:
+                    return res
+            return None
+        return _dfs(self.model, []) if self.model is not None else None
+
+    def _iter_inspector_tree(self):
+        """Returns flattened visible rows: (node, depth, has_children, is_expanded)."""
+        rows = []
+        if self.model is None:
+            return rows
+
+        def _walk_tree(node, depth):
+            children = self._collect_named_children(node)
+            has_ch = len(children) > 0
+            is_exp = (id(node) in self._insp_expanded)
+            rows.append((node, depth, has_ch, is_exp))
+            if has_ch and is_exp:
+                for ch in children:
+                    _walk_tree(ch, depth + 1)
+
+        root_children = self._collect_named_children(self.model)
+        for top in root_children:
+            _walk_tree(top, 0)
+        return rows
+
+    def right_click_inspector(self, mx, my):
+        if not self._inspector:
+            return False
+        _, h = self.get_viewport_size()
+        px_gl, py_gl = float(mx), float(h) - float(my)
+        for kind, target, (x0, y0, x1, y1) in reversed(self._insp_tree_rects):
+            if kind == "select" and x0 <= px_gl <= x1 and y0 <= py_gl <= y1:
+                self._insp_ctx_menu = {"node": target, "x": px_gl, "y": py_gl, "rects": []}
+                return True
+        if self._insp_ctx_menu is not None:
+            self._insp_ctx_menu = None
+            return True
+        return False
+
+    def scroll_inspector(self, mx, my, delta_steps):
+        if not self._inspector or not getattr(self, "_insp_tree_box", None):
+            return False
+        _, h = self.get_viewport_size()
+        px_gl, py_gl = float(mx), float(h) - float(my)
+        x0, y0, x1, y1 = self._insp_tree_box
+        if x0 <= px_gl <= x1 and y0 <= py_gl <= y1:
+            self._insp_tree_scroll = max(0, self._insp_tree_scroll - int(delta_steps) * 3)
+            self._insp_ctx_menu = None
+            return True
+        return False
+
+    def _get_world_grid_data(self):
+        """Builds and caches the 3-plane (XY, XZ, YZ) neutral-gray reference grid at World (0,0,0)."""
+        span = max(50.0, round(float(self.far) * 0.05, 1))
+        step = max(10.0, round(span / 20.0, 1))
+        n = int(round(span / step))
+        extent = n * step
+        key = (extent, step)
+        if getattr(self, "_insp_grid_cache", None) is not None and self._insp_grid_cache[0] == key:
+            return self._insp_grid_cache[1]
+
+        grid_verts = []
+        for i in range(-n, n + 1):
+            if i == 0:
+                continue  # Principal axes are drawn separately with slightly higher contrast
+            p = i * step
+            # XY plane (Z = 0)
+            grid_verts.extend([p, -extent, 0.0, p, extent, 0.0, -extent, p, 0.0, extent, p, 0.0])
+            # XZ plane (Y = 0)
+            grid_verts.extend([p, 0.0, -extent, p, 0.0, extent, -extent, 0.0, p, extent, 0.0, p])
+            # YZ plane (X = 0)
+            grid_verts.extend([0.0, p, -extent, 0.0, p, extent, 0.0, -extent, p, 0.0, extent, p])
+
+        ae = extent * 1.08
+        axis_verts = [
+            -ae, 0.0, 0.0, ae, 0.0, 0.0,
+            0.0, -ae, 0.0, 0.0, ae, 0.0,
+            0.0, 0.0, -ae, 0.0, 0.0, ae,
+        ]
+        batches = (
+            ((0.62, 0.65, 0.70, 0.14), _VBOMesh(grid_verts, stride_floats=3, mode=GL_LINES)),
+            ((0.78, 0.80, 0.84, 0.45), _VBOMesh(axis_verts, stride_floats=3, mode=GL_LINES)),
+        )
+        self._insp_grid_cache = (key, batches)
+        return batches
+
+    def _draw_inspector_overlay(self):
+        insp = self._inspector
+        if not insp:
+            self._insp_rects = []
+            return
+        node = insp["node"]
+
+        # Re-evaluate ancestor chain so the 3D triad and World readout track moving axes live
+        _push_matrix()
+        _load_matrix(_IDENTITY_4X4)
+        for n_i in insp["chain"]:
+            if hasattr(n_i, "apply"):
+                n_i.apply()
+        m_sel = list(_current_matrix())
+        for n_i in reversed(insp["chain"]):
+            if hasattr(n_i, "unapply"):
+                n_i.unapply()
+        _pop_matrix()
+
+        # Apply local origin & orientation when inspecting Grid or Plane in normal/basis mode
+        if isinstance(node, (Grid, Plane)) and node._mode != "xy":
+            vals = node.coords()
+            ox, oy, oz = float(vals[0]), float(vals[1]), float(vals[2])
+            if node._mode == "normal":
+                nx, ny, nz = float(vals[3]), float(vals[4]), float(vals[5])
+                _, angle, axis = _polar3((nx, ny, nz))
+                m_loc = _mat4_mul(_mat4_translate_only(ox, oy, oz), _mat4_rotate_only(angle, *axis))
+            else:
+                xx, xy, xz = float(vals[3]), float(vals[4]), float(vals[5])
+                zx, zy, zz = float(vals[6]), float(vals[7]), float(vals[8])
+                yx, yy, yz = _cross3((zx, zy, zz), (xx, xy, xz))
+                m_loc = [
+                    xx, xy, xz, 0.0,
+                    yx, yy, yz, 0.0,
+                    zx, zy, zz, 0.0,
+                    ox, oy, oz, 1.0,
+                ]
+            m_sel = _mat4_mul(m_sel, m_loc)
+
+        # 1. Draw unobtrusive neutral-gray 3-plane World (0,0,0) reference grid (when toggled on)
+        if getattr(self, "_insp_show_grid", False):
+            glEnable(GL_BLEND)
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE)
+            glDepthMask(GL_FALSE)
+            _gl33.flat.use()
+            _gl33.flat.set_mat4("u_mvp", _mat4_mul(_proj_matrix, _view_matrix))
+            for col, mesh in self._get_world_grid_data():
+                _gl33.flat.set_vec4("u_color", *col)
+                mesh.draw()
+            glDepthMask(GL_TRUE)
+            glDisable(GL_BLEND)
+
+        # 2. Draw 3D RGB XYZ triad at selected object's local origin
+        L = 80.0
+        axes = (
+            ((0.0, 0.0, 0.0), (L, 0.0, 0.0), (1.0, 0.15, 0.15, 1.0)),
+            ((0.0, 0.0, 0.0), (0.0, L, 0.0), (0.15, 1.0, 0.25, 1.0)),
+            ((0.0, 0.0, 0.0), (0.0, 0.0, L), (0.20, 0.55, 1.0, 1.0)),
+        )
+        glDisable(GL_DEPTH_TEST)
+        _gl33.flat.use()
+        _gl33.flat.set_mat4("u_mvp", _mat4_mul(_proj_matrix, _mat4_mul(_view_matrix, m_sel)))
+        if getattr(self, "_insp_vao", None) is None:
+            self._insp_vao = glGenVertexArrays(1)
+            self._insp_vbo = glGenBuffers(1)
+            glBindVertexArray(self._insp_vao)
+            glBindBuffer(GL_ARRAY_BUFFER, self._insp_vbo)
+            glEnableVertexAttribArray(0)
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, ctypes.c_void_p(0))
+        else:
+            glBindVertexArray(self._insp_vao)
+            glBindBuffer(GL_ARRAY_BUFFER, self._insp_vbo)
+
+        for p0, p1, col in axes:
+            raw = struct.pack("<6f", p0[0], p0[1], p0[2], p1[0], p1[1], p1[2])
+            glBufferData(GL_ARRAY_BUFFER, len(raw), raw, GL_STREAM_DRAW)
+            _gl33.flat.set_vec4("u_color", *col)
+            glDrawArrays(GL_LINES, 0, 2)
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        glBindVertexArray(0)
+        glEnable(GL_DEPTH_TEST)
+        if self.hud is None:
+            return
+        self.hud._ensure_gl_resources()
+        if self.hud._tex is None:
+            return
+
+        w, h = self.get_viewport_size()
+        temp_cap = Capture()
+        temp_cap.t = _mat4_to_rows(_mat4_mul(_view_matrix, m_sel))
+        pt = self.hud._project_capture_to_screen(temp_cap, w, h)
+        if pt is None:
+            self._insp_rects = []
+            return
+
+        ax, ay = pt
+        cw, ch_h = self.hud._char_step_x, self.hud._glyph_h
+        pad_x, pad_y = 7.0, 6.0
+        row_h = ch_h + 6.0
+
+        title = self._format_node_name(node)
+        if id(node) not in self._node_names:
+            for anc in reversed(insp["chain"][:-1]):
+                anc_name = self._node_names.get(id(anc))
+                if anc_name:
+                    title = "%s (%s)" % (anc_name, type(node).__name__)
+                    break
+
+        wx, wy, wz = m_sel[12], m_sel[13], m_sel[14]
+        world_str = "World: (%.2f, %.2f, %.2f)" % (wx, wy, wz)
+
+        btn_w = cw * 3.0 + 6.0
+        header_w = len(title) * cw + btn_w + 14.0
+        box_w = max(header_w, len(world_str) * cw) + 2.0 * pad_x
+        box_h = 2.0 * row_h + 2.0 * pad_y
+
+        bx0 = max(6.0, min(float(w) - box_w - 6.0, ax + 45.0))
+        by0 = max(6.0, min(float(h) - box_h - 6.0, ay + 35.0))
+        bx1, by1 = bx0 + box_w, by0 + box_h
+
+        solid_batches, glyph_batches = {}, {}
+
+        def _quad(col, qx0, qy0, qx1, qy1):
+            solid_batches.setdefault(col, []).extend([
+                qx0, qy0, 0.0, 0.0, qx1, qy0, 0.0, 0.0, qx1, qy1, 0.0, 0.0,
+                qx0, qy0, 0.0, 0.0, qx1, qy1, 0.0, 0.0, qx0, qy1, 0.0, 0.0,
+            ])
+
+        def _text(col, s_txt, tx, ty):
+            buf = glyph_batches.setdefault(col, [])
+            cx = tx
+            for ch in str(s_txt):
+                code = ord(ch)
+                if 32 <= code <= 255 and code != 127:
+                    u0, u1 = code / 256.0, (code + 1) / 256.0
+                    buf.extend([
+                        cx, ty, u0, 1.0, cx + self.hud._glyph_w, ty, u1, 1.0, cx + self.hud._glyph_w, ty + ch_h, u1, 0.0,
+                        cx, ty, u0, 1.0, cx + self.hud._glyph_w, ty + ch_h, u1, 0.0, cx, ty + ch_h, u0, 0.0,
+                    ])
+                cx += cw
+
+        # Leader line + anchor dot + card background
+        ex, ey = max(bx0, min(bx1, ax)), max(by0, min(by1, ay))
+        dist = hypot(ex - ax, ey - ay)
+        line_col = (0.35, 0.80, 1.0, 1.0)
+        if dist > 1.0:
+            nx, ny = (-(ey - ay) / dist) * 0.75, ((ex - ax) / dist) * 0.75
+            solid_batches.setdefault(line_col, []).extend([
+                ax - nx, ay - ny, 0.0, 0.0, ax + nx, ay + ny, 0.0, 0.0, ex + nx, ey + ny, 0.0, 0.0,
+                ax - nx, ay - ny, 0.0, 0.0, ex + nx, ey + ny, 0.0, 0.0, ex - nx, ey - ny, 0.0, 0.0,
+            ])
+        _quad(line_col, ax - 2.5, ay - 2.5, ax + 2.5, ay + 2.5)
+        _quad((0.10, 0.12, 0.18, 0.90), bx0, by0, bx1, by1)
+
+        # Row 1 (top): Title + [x] button
+        ry1 = by1 - pad_y
+        ry0 = ry1 - row_h
+        _text((0.45, 0.85, 1.0, 1.0), title, bx0 + pad_x, ry0 + 3.0)
+
+        rx1 = bx1 - pad_x
+        rx0 = rx1 - btn_w
+        _quad((0.55, 0.22, 0.24, 0.92), rx0, ry0 + 1.0, rx1, ry1 - 1.0)
+        _text((0.96, 0.98, 1.0, 1.0), "[x]", rx0 + 3.0, ry0 + 3.0)
+        self._insp_rects = [("close", (rx0, ry0 + 1.0, rx1, ry1 - 1.0))]
+
+        # Row 2 (middle): Live World coordinates
+        ry1 = ry0 - 2.0
+        ry0 = ry1 - row_h
+        _text((0.78, 0.84, 0.92, 1.0), world_str, bx0 + pad_x, ry0 + 3.0)
+
+        glDisable(GL_DEPTH_TEST)
+        glEnable(GL_BLEND)
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE)
+        try:
+            self.hud._flush_2d_batches(w, h, solid_batches, glyph_batches)
+        finally:
+            glDisable(GL_BLEND)
+            glEnable(GL_DEPTH_TEST)
+        self._draw_inspector_tree(w, h)
 
     def render_frame(self, width=None, height=None):
         """Renders one complete frame into the active OpenGL 3.3 Core context."""
@@ -5326,7 +6292,9 @@ class VismachScene(object):
             _pop_matrix()
         elif hasattr(self.hud, "draw"):
             self.hud.draw()
+        self._draw_inspector_overlay()
         self._draw_gizmo(w, h)
+
 
 
 _SCENE_ATTRS = frozenset((
@@ -5369,13 +6337,12 @@ class _GL33Canvas(tkinter.Frame):
         self.bind("<Destroy>", self._on_destroy)
 
         self.bind("<ButtonPress-1>", self._on_btn1_press)
+        self.bind("<Double-Button-1>", self._on_btn1_double)
         self.bind("<B1-Motion>", self._on_btn1_motion)
         self.bind("<ButtonPress-2>", self._on_btn2_press)
         self.bind("<B2-Motion>", self._on_btn2_motion)
         self.bind("<ButtonPress-3>", self._on_btn3_press)
         self.bind("<B3-Motion>", self._on_btn3_motion)
-        self.bind("<Button-4>", lambda e: self._zoom(0.9))
-        self.bind("<Button-5>", lambda e: self._zoom(1.1))
         self.bind("<MouseWheel>", self._on_mousewheel)
         self.bind("<Motion>", self._on_motion)
         self.bind("<Leave>", self._on_leave)
@@ -5587,6 +6554,12 @@ class _GL33Canvas(tkinter.Frame):
         if self.scene.press_pointer(event.x, event.y):
             self.tkRedraw()
 
+    def _on_btn1_double(self, event):
+        self._last_mx, self._last_my = event.x, event.y
+        self.focus_set()
+        if self.scene.double_click_pointer(event.x, event.y):
+            self.tkRedraw()
+
     def _on_btn1_motion(self, event):
         if self.scene.drag_pointer(event.x, event.y):
             self.tkRedraw()
@@ -5616,6 +6589,8 @@ class _GL33Canvas(tkinter.Frame):
 
     def _on_btn3_press(self, event):
         self._last_mx, self._last_my = event.x, event.y
+        if self.scene.right_click_pointer(event.x, event.y):
+            self.tkRedraw()
 
     def _on_btn3_motion(self, event):
         dy = event.y - self._last_my
@@ -5751,6 +6726,18 @@ def main(model, tool, work, size=10, hud=0, rotation_vectors=None, lat=0, lon=0,
     world = Capture()
 
     t.model = Collection([model, world])
+
+    names_by_id = {}
+    try:
+        caller = sys._getframe(1)
+        for scope in (caller.f_globals, caller.f_locals):
+            for k, v in scope.items():
+                if not k.startswith("_") and id(v) not in names_by_id:
+                    names_by_id[id(v)] = k
+    except ValueError:
+        pass
+    t.scene._node_names = names_by_id
+
     t.perspective = True
     t.distance = size * 3
     t.near = size * 0.01
