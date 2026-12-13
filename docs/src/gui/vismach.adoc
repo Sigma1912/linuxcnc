@@ -535,6 +535,78 @@ expressions are compiled once when the model is constructed:
   polled once at the start of each redraw cycle (`poll_all_stats()`),
   avoiding redundant status polls across multiple model parts.
 
+== Heads-Up Display (HUD) and Control Panel
+
+`Hud()` creates an OpenGL 3.3 Core 2D overlay that can display a semi-transparent
+status box in the top-left corner of the viewport as well as screen-projected
+3D callout labels with leader lines attached to moving parts in the scene.
+
+Pass the configured `Hud()` instance to `main(..., hud=myhud)`.
+
+=== Creating and Styling the HUD
+
+* `myhud = Hud(showme=1)` +
+  Creates a HUD instance. Set `showme=0` to start with the HUD hidden
+  (it can be shown later with `myhud.show(string)`).
+* `myhud.set_font(font_name="DejaVu Sans Mono", size=15)` +
+  Selects an installed Xft font family/pattern and pixel size for both
+  corner HUD text and 3D callout labels.
+* `myhud.set_hud_rgba(r, g, b, a)` +
+  Sets the default background RGBA color (values `0.0` to `1.0`) for the
+  top-left HUD box and 3D callout boxes.
+* `myhud.set_hud_text_rgb(r, g, b)` +
+  Sets the default text RGB color (values `0.0` to `1.0`) for the
+  top-left HUD box and 3D callout labels.
+
+=== Corner Status Box
+
+Lines added to the corner HUD are evaluated and redrawn on every refresh cycle:
+
+* `myhud.add_txt(string, tag=None)` +
+  Adds a static string or live template expression to the top-left HUD box.
+  Embedded `{prefix.attr}` expressions (including math, conditionals, and
+  Python format specifiers) are compiled once and evaluated on each redraw:
+** `myhud.add_txt("DMU 160 P")`
+** `myhud.add_txt("Z Work: {{s.actual_position[2]} - {s.g5x_offset[2]}:.3f} mm")`
+* `myhud.add_pin(string, pin=None, tag=None)` +
+  Formats a single HAL pin, `"prefix.attr"` string, or `"{prefix.attr}"`
+  expression using standard Python `.format()` syntax:
+** `myhud.add_pin("Spindle: {:.0f} RPM", "hal.spindle.0.speed-out")`
+* `myhud.show(string)` / `myhud.hide()` +
+  `show(string)` makes the HUD visible and appends `string` to the corner box;
+  `hide()` hides the entire HUD and all 3D callouts.
+
+=== Interactive HUD Control Panel
+
+`Hud` can render a collapsible on-screen control drawer anchored at the
+bottom-left corner of the OpenGL viewport (expanding upward above its
+pinned title bar) to adjust HAL pins, signals, and machine modes without
+an external PyVCP/GladeVCP panel.
+
+* `myhud.set_panel_title(title="Controls", collapsed=False)` +
+  Sets the title and initial collapsed state of the interactive control drawer.
+* `myhud.add_status_badge(label, states, tag=None)` +
+  Displays a live multi-state indicator badge. `states` is a list of
+  `(condition_expr, display_text[, rgba])` tuples.
+* `myhud.add_button(label, target, pin=None, value=1, momentary=True, tag=None)` +
+  Adds a clickable button bound to a `hal.component` pin, external HAL pin
+  name, or `":signal-name"`. When `momentary=True` (default), writes `value` on
+  press and `0` on release.
+* `myhud.add_selector(label, options, momentary=True, tag=None)` +
+  Adds a single row with `label` on the left and inline state-indicating
+  buttons on the right. `options` is a list of
+  `(btn_label, target, active_expr[, active_rgba[, pin[, value]]])` tuples.
+* `myhud.add_toggle(label, target, pin=None, initial=None, tag=None)` +
+  Adds a boolean checkbox toggle bound to a HAL pin or `":signal-name"`, with
+  an optional `initial` startup value.
+* `myhud.add_slider(label, target, pin=None, min_val=0.0, max_val=1.0, step=0.05, fmt="{:.2f}", initial=None, tag=None)` +
+  Adds a precision slider supporting track dragging, `[-]` and `[+]` step
+  buttons, mouse-wheel steps while hovered, and click-to-type numeric entry
+  (`Enter` to apply, `Esc` to cancel).
+* `myhud.apply_initial_values()` +
+  Re-applies configured `initial=` values for all controls (called
+  automatically once at startup by `main()`).
+
 === CAD Viewport, Display Modes, and Gizmo Toolbar
 
 `VismachScene` (and the standard `vismach` window) provides a modern CAD-style
@@ -677,5 +749,10 @@ OpenGL 3.3 Core widget (for example `QOpenGLWidget` or `Gtk.GLArea`):
 * `scene.hud.atlas_builder = fn` — Optional callback `fn(family, pt_size)`
   returning `(atlas_width, atlas_height, alpha_bytes)` to supply a custom
   font glyph atlas when `libXft` is unavailable.
-
+* `scene.hover_pointer(mx, my)`, `scene.press_pointer(mx, my)`,
+  `scene.drag_pointer(mx, my)`, `scene.release_pointer()`,
+  `scene.scroll_pointer(mx, my, delta_steps, zoom_factor=None)`,
+  `scene.leave_pointer()`, and `scene.handle_key(keysym, char="")` +
+  Toolkit-agnostic input methods that route pointer and keyboard events to
+  interactive `Hud` controls and the 3D orientation gizmo.
 // vim: set syntax=asciidoc:
