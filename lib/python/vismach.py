@@ -528,6 +528,8 @@ class _GL33Renderer:
         self.hud = None
         self.color = [1.0, 1.0, 1.0, 1.0]
         self.emission = [0.0, 0.0, 0.0]
+        self.highlight = frozenset()   # id() of nodes drawn with a highlight tint (VismachScene.set_highlight)
+        self.current_node = None
         self._last_lit_color = None
         self._last_lit_emission = None
         self._last_flat_color = None
@@ -587,6 +589,8 @@ class _GL33Renderer:
             self._last_lit_color = col
             self.lit.set_vec4("u_color", *col)
         em = tuple(self.emission)
+        if self.highlight and id(self.current_node) in self.highlight:
+            em = (min(1.0, em[0] + 0.10), min(1.0, em[1] + 0.28), min(1.0, em[2] + 0.52))
         if em != self._last_lit_emission:
             self._last_lit_emission = em
             self.lit.set_vec3("u_emission", *em)
@@ -987,17 +991,56 @@ class Collection(object):
             for name in ("apply", "capture", "draw", "traverse", "unapply"):
                 fn = getattr(p, name, None)
                 if fn is not None:
-                    steps.append(fn)
+                    if name == "draw":
+                        steps.append(lambda f=fn, node=p: self._draw_leaf(f, node))
+                    else:
+                        steps.append(fn)
         self._steps = steps
         self._steps_parts = list(self.parts)
         return steps
 
+    @staticmethod
+    def _draw_leaf(draw_fn, node):
+        if getattr(node, "vm_hidden", False) or getattr(node, "vm_suppressed", False):
+            return
+        prev = _gl33.current_node
+        _gl33.current_node = node
+        try:
+            draw_fn()
+        finally:
+            _gl33.current_node = prev
+
     def traverse(self):
+        global _has_transparent
+        if getattr(self, "vm_hidden", False) or getattr(self, "vm_suppressed", False):
+            return
+        insp_a = getattr(self, "vm_alpha", 1.0)
+        is_sel = id(self) in _gl33.highlight
+        prev_col = None
+        prev_em = None
+        prev_sel = _gl33.highlight
+        if insp_a < 1.0:
+            _has_transparent = True
+            prev_col = list(_gl33.color)
+            _gl33.color = [prev_col[0], prev_col[1], prev_col[2], prev_col[3] * insp_a]
+        if is_sel:
+            prev_em = list(_gl33.emission)
+            _gl33.emission = [
+                min(1.0, prev_em[0] + 0.10),
+                min(1.0, prev_em[1] + 0.28),
+                min(1.0, prev_em[2] + 0.52),
+            ]
+            _gl33.highlight = frozenset()
         steps = getattr(self, "_steps", None)
         if steps is None or self._steps_parts != self.parts:
             steps = self._build_steps()
-        for fn in steps:
-            fn()
+        for step in steps:
+            step()
+        if is_sel:
+            _gl33.highlight = prev_sel
+            _gl33.emission = prev_em
+        if prev_col is not None:
+            _gl33.color = prev_col
 
     def volume(self):
         if hasattr(self, "vol") and self.vol != 0:
@@ -1378,47 +1421,63 @@ class Color(Collection, ArgsBase):
     """Sets RGBA color and optional emissive glow on parts."""
     def __init__(self, *args, **kwargs):
         if len(args) == 2 and not _is_parts_list(args[0]) and _is_parts_list(args[1]):
-            self._legacy_mode = True
-            self._legacy_color = args[0]
-            Collection.__init__(self, args[1])
-            return
+            color, parts = args[0], args[1]
+            prefix = None
+            glow = kwargs.get("glow", 0.0)
+        else:
+            parts = args[0]
+            prefix, rest = _split_comp(args[1:])
+            if not rest:
+                raise TypeError("Color expects (parts, [prefix,] color[, glow])")
+            color = rest[0]
+            glow = rest[1] if len(rest) > 1 else kwargs.get("glow", 0.0)
 
-        self._legacy_mode = False
-        parts = args[0]
         Collection.__init__(self, parts)
-        prefix, rest = _split_comp(args[1:])
-        if not rest:
-            raise TypeError("Color expects (parts, [prefix,] color[, glow])")
-        color = rest[0]
-        glow = rest[1] if len(rest) > 1 else kwargs.get("glow", 0.0)
-
         c_vals = list(color)
         if len(c_vals) == 3:
             c_vals.append(1.0)
-        elif len(c_vals) != 4:
+        elif len(c_vals) == 4:
+            if type(c_vals[3]) is int and c_vals[3] == 0:
+                c_vals[3] = 1.0
+        else:
             raise TypeError("Color expects [R, G, B] or [R, G, B, A]")
 
         ArgsBase.__init__(self, prefix, c_vals[0], c_vals[1], c_vals[2], c_vals[3], glow)
 
+    def get_alpha(self):
+        return float(self.coords()[3])
+
+    def set_alpha(self, alpha):
+        a = max(0.0, min(1.0, float(alpha)))
+        if getattr(self, "_static_vals", None) is not None and len(self._static_vals) >= 4:
+            self._static_vals[3] = a
+        elif getattr(self, "_resolvers", None) is not None and len(self._resolvers) >= 4:
+            self._resolvers[3] = lambda val=a: val
+
     def traverse(self):
-        global _has_transparent
+        if getattr(self, "vm_hidden", False) or getattr(self, "vm_suppressed", False):
+            return
+        is_sel = id(self) in _gl33.highlight
+        prev_sel = _gl33.highlight
         self.apply()
+        if is_sel:
+            _gl33.emission = [
+                min(1.0, _gl33.emission[0] + 0.10),
+                min(1.0, _gl33.emission[1] + 0.28),
+                min(1.0, _gl33.emission[2] + 0.52),
+            ]
+            _gl33.highlight = frozenset()
         try:
             super().traverse()
         finally:
+            if is_sel:
+                _gl33.highlight = prev_sel
             self.unapply()
 
     def apply(self):
         global _has_transparent
         self._prev_color = list(_gl33.color)
         self._prev_emission = list(_gl33.emission)
-
-        if self._legacy_mode:
-            c = self._legacy_color
-            r, g, b = float(c[0]), float(c[1]), float(c[2])
-            _gl33.color = [r, g, b, 1.0]
-            _gl33.emission = [0.0, 0.0, 0.0]
-            return
 
         r, g, b, a, glow = self.coords()
         r, g, b = float(r), float(g), float(b)
@@ -2040,6 +2099,9 @@ class _MeshBase:
 
         self._pending_floats = self._build_floats(self._filename, self._data)
         self._source_stamp = new_stamp
+        # kept for re-reads (mesh_triangles, invalidate_gl): a relative path means "relative to the
+        # working directory at load time", which a host application may have changed since
+        self._abs_filename = os.path.abspath(self._filename) if self._filename else None
         if self._vbo_mesh is not None:
             self._stale_mesh = self._vbo_mesh
             self._vbo_mesh = None
@@ -2372,12 +2434,25 @@ def _mat4_scale_only(sx, sy, sz):
         0.0, 0.0, 0.0, 1.0,
     ]
 
+def _clear_sensor_captures(node):
+    if isinstance(node, Capture):
+        node.sensor_t = None
+        return
+    attached = getattr(node, "_sensor_capture", None)
+    if attached is not None:
+        attached.sensor_t = None
+    for part in getattr(node, "parts", None) or ():
+        _clear_sensor_captures(part)
+
 
 def evaluate_kinematics(node, mat=None):
     """
     Traverses the Vismach scene graph without OpenGL calls and updates all
     Capture.sensor_t matrices via each node's coords() method.
     """
+    if getattr(node, "vm_suppressed", False):
+        _clear_sensor_captures(node)
+        return
     if mat is None:
         mat = list(_IDENTITY_4X4)
 
@@ -2720,6 +2795,8 @@ class VirtualSensorLoop:
             def _check():
                 if not enable_fn():
                     return False
+                if getattr(a.capture, "sensor_t", None) is None or getattr(b.capture, "sensor_t", None) is None:
+                    return False
                 dx, dy, dz = _capture_local_pos(a.capture, b.capture)
                 hit = (dx * dx + dy * dy + dz * dz) <= r_sum2
                 return (not hit) if invert else hit
@@ -2736,6 +2813,8 @@ class VirtualSensorLoop:
 
             def _check():
                 if not enable_fn():
+                    return False
+                if getattr(a.capture, "sensor_t", None) is None or getattr(b.capture, "sensor_t", None) is None:
                     return False
                 pt[:] = _capture_local_pos(a.capture, b.capture)
                 closest = np.clip(pt, bmin, bmax)
@@ -2756,6 +2835,8 @@ class VirtualSensorLoop:
 
             def _check():
                 if not enable_fn():
+                    return False
+                if getattr(a.capture, "sensor_t", None) is None or getattr(b.capture, "sensor_t", None) is None:
                     return False
                 px, py, pz = _capture_local_pos(a.capture, b.capture)
                 if axis == "x":
@@ -2810,6 +2891,8 @@ class VirtualSensorLoop:
 
             def _check():
                 if not enable_fn():
+                    return False
+                if getattr(a.capture, "sensor_t", None) is None or getattr(b.capture, "sensor_t", None) is None:
                     return False
                 md = _get_sphere_mesh_data()
                 if md is None:
@@ -4541,6 +4624,67 @@ class _XSetWindowAttributes(ctypes.Structure):
         ("cursor", ctypes.c_ulong),
     ]
 
+def _mat4_inv(m):
+    """Inverts a column-major 4x4 matrix; returns None if singular."""
+    inv = [0.0] * 16
+    inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10]
+    inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10]
+    inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9]
+    inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9]
+    inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10]
+    inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10]
+    inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9]
+    inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9]
+    inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6]
+    inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6]
+    inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5]
+    inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5]
+    inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6]
+    inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6]
+    inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5]
+    inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5]
+    det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12]
+    if abs(det) < 1e-18:
+        return None
+    inv_det = 1.0 / det
+    return [v * inv_det for v in inv]
+
+
+def _mat4_transform_pt(m, p):
+    w = m[3]*p[0] + m[7]*p[1] + m[11]*p[2] + m[15]
+    iw = 1.0 / w if abs(w) > 1e-18 else 1.0
+    return (
+        (m[0]*p[0] + m[4]*p[1] + m[8]*p[2] + m[12]) * iw,
+        (m[1]*p[0] + m[5]*p[1] + m[9]*p[2] + m[13]) * iw,
+        (m[2]*p[0] + m[6]*p[1] + m[10]*p[2] + m[14]) * iw,
+    )
+
+
+def _mat4_transform_vec(m, v):
+    return (
+        m[0]*v[0] + m[4]*v[1] + m[8]*v[2],
+        m[1]*v[0] + m[5]*v[1] + m[9]*v[2],
+        m[2]*v[0] + m[6]*v[1] + m[10]*v[2],
+    )
+
+
+def mesh_triangles(node):
+    """Triangles of a loaded STL/OBJ node as a float64 array (N, 3, 3) in the node's own frame, or None."""
+    stamp = getattr(node, "_source_stamp", None)
+    cache = getattr(node, "_tri_array_cache", None)
+    if cache is not None and cache[0] == stamp:
+        return cache[1]
+    floats = getattr(node, "_pending_floats", None)
+    if not floats and hasattr(node, "_build_floats"):
+        path = getattr(node, "_abs_filename", None) or getattr(node, "_filename", None)
+        floats = node._build_floats(path, getattr(node, "_data", None))
+    if not floats:
+        return None
+    a = np.asarray(floats, dtype=np.float64).reshape(-1, 6)[:, :3]
+    tris = a[:(len(a) // 3) * 3].reshape(-1, 3, 3)
+    node._tri_array_cache = (stamp, tris)
+    return tris
+
 
 class VismachScene(object):
     """
@@ -4597,6 +4741,10 @@ class VismachScene(object):
         self._gizmo_vbo = None
         self._clear_hover = False
         self._plotters = []
+        self.node_names = {}            # id(node) -> variable name; filled by main()/set_model()
+        self.on_scene_rendered = []     # add-on hooks, see "Add-on hooks" below
+        self.on_frame_end = []
+        self._hook_errors = set()
 
     @property
     def hud(self):
@@ -4779,27 +4927,32 @@ class VismachScene(object):
         return hud_chg or giz_chg
 
     def press_pointer(self, mx, my, reverse=False):
-        """Handles primary pointer press on HUD controls or the 3D orientation gizmo."""
-        if self.hud is not None and self.hud.press_controls(mx, my):
-            return True
         if self.click_gizmo(mx, my, reverse=reverse):
+            return True
+        if self.hud is not None and self.hud.press_controls(mx, my):
             return True
         return False
 
+    def right_click_pointer(self, mx, my):
+        if self.click_gizmo(mx, my, reverse=True): return True
+        return False
+
+    def double_click_pointer(self, mx, my):
+        """Nothing in the scene reacts to a double click; hosts and add-ons may use it."""
+        return False
+
     def drag_pointer(self, mx, my):
-        """Handles primary pointer drag when an interactive HUD slider is active."""
         if self.hud is not None and self.hud.drag_controls(mx, my):
             return True
         return False
 
     def release_pointer(self):
-        """Releases any active HUD slider drag or momentary button."""
         if self.hud is not None and self.hud.release_controls():
             return True
         return False
 
     def scroll_pointer(self, mx, my, delta_steps, zoom_factor=None):
-        """Steps a hovered HUD slider on mouse wheel, or zooms the camera otherwise."""
+        """Steps a hovered HUD slider, or zooms the camera."""
         if self.hud is not None and self.hud.scroll_controls(mx, my, delta_steps):
             return True
         if zoom_factor is not None:
@@ -5047,6 +5200,178 @@ class VismachScene(object):
         glBindBuffer(GL_ARRAY_BUFFER, 0)
         glBindVertexArray(0)
 
+    # ------------------------------------------------------------------
+    # Add-on hooks
+    #
+    # The scene draws and animates the model. Selecting, measuring, editing and anything else
+    # that needs to *understand* the model belongs in an add-on application, which uses:
+    #
+    #   walk(visit)            every node with its chain and world matrices
+    #   screen_ray / project   pixel <-> world, in the pointer API's pixel coordinates
+    #   pixel_size             world length of one pixel (constant-size markers)
+    #   set_highlight          tint nodes (selection feedback)
+    #   node.vm_hidden / vm_suppressed / vm_alpha    per-node visibility and opacity overrides
+    #   on_scene_rendered / on_frame_end             callbacks(scene, width, height)
+    #   set_model / node_names / invalidate_gl       swapping models and GL contexts
+    #   mesh_triangles(node)   triangles of a loaded STL/OBJ as a numpy array
+    # ------------------------------------------------------------------
+    def walk(self, visit, include_hidden=False):
+        """
+        Depth-first walk of self.model, applying each node's transform as rendering does.
+        visit(node, chain, frames) is called for every node; chain is [root, ..., node] and
+        frames[i] = (before, after): column-major 4x4 matrices (local -> world) of the frame
+        chain[i]'s own arguments live in, and of the frame inside it.
+        Nodes flagged vm_hidden / vm_suppressed, and Show nodes currently at scale 0, are
+        skipped with their children unless include_hidden is True.
+        """
+        if self.model is None:
+            return
+
+        def _walk(node, chain, frames):
+            if node is None:
+                return
+            if not include_hidden:
+                if getattr(node, "vm_hidden", False) or getattr(node, "vm_suppressed", False):
+                    return
+                if isinstance(node, Show):
+                    const, var, sc_true, sc_false = node.coords()
+                    if (sc_true if const == var else sc_false) == 0:
+                        return
+            before = list(_current_matrix())
+            pushed = False
+            if hasattr(node, "apply"):
+                node.apply()
+                pushed = True
+            after = list(_current_matrix())
+            cur_chain = chain + [node]
+            cur_frames = frames + [(before, after)]
+            try:
+                visit(node, cur_chain, cur_frames)
+                for child in getattr(node, "parts", None) or ():
+                    _walk(child, cur_chain, cur_frames)
+            finally:
+                if pushed and hasattr(node, "unapply"):
+                    node.unapply()
+
+        saved_inv_view = list(_inv_view_matrix)
+        _inv_view_matrix[:] = _IDENTITY_4X4
+        _push_matrix()
+        _load_matrix(_IDENTITY_4X4)
+        try:
+            _walk(self.model, [], [])
+        finally:
+            _pop_matrix()
+            _inv_view_matrix[:] = saved_inv_view
+
+    def _camera(self, width=None, height=None):
+        """(proj, view, w, h) for the current camera without disturbing the matrix stack."""
+        w, h = (int(width), int(height)) if width and height else self.get_viewport_size()
+        saved = list(_current_matrix())
+        try:
+            proj, view = self.compute_camera_matrices(w, h)
+        finally:
+            _load_matrix(saved)
+        return proj, view, w, h
+
+    def screen_ray(self, mx, my):
+        """World-space ray (origin, unit direction) through pixel (mx, my), origin top-left; None if degenerate."""
+        proj, view, w, h = self._camera()
+        if w <= 1 or h <= 1:
+            return None
+        inv_vp = _mat4_inv(_mat4_mul(proj, view))
+        if inv_vp is None:
+            return None
+        ndc_x = (2.0 * float(mx) / float(w)) - 1.0
+        ndc_y = 1.0 - (2.0 * float(my) / float(h))
+        p_near = _mat4_transform_pt(inv_vp, (ndc_x, ndc_y, -1.0))
+        p_far = _mat4_transform_pt(inv_vp, (ndc_x, ndc_y, 1.0))
+        d = (p_far[0] - p_near[0], p_far[1] - p_near[1], p_far[2] - p_near[2])
+        n = hypot(d[0], d[1], d[2])
+        if n < 1e-12:
+            return None
+        return p_near, (d[0] / n, d[1] / n, d[2] / n)
+
+    def project(self, points):
+        """
+        World points (N,3) -> (xy, ndc_z, ok): pixel positions (N,2) with origin top-left, normalised
+        depth (-1 near .. 1 far) and a mask that is False for points behind the camera.
+        """
+        proj, view, w, h = self._camera()
+        vp = np.array(_mat4_mul(proj, view), dtype=np.float64).reshape(4, 4).T
+        P = np.atleast_2d(np.asarray(points, dtype=np.float64))
+        clip = np.c_[P, np.ones(len(P))] @ vp.T
+        cw = clip[:, 3]
+        ok = cw > 1e-9
+        inv = np.where(ok, 1.0 / np.where(ok, cw, 1.0), 0.0)
+        xy = np.c_[(clip[:, 0] * inv * 0.5 + 0.5) * w, (1.0 - (clip[:, 1] * inv * 0.5 + 0.5)) * h]
+        return xy, clip[:, 2] * inv, ok
+
+    def pixel_size(self, world_point=None):
+        """World-space length of one screen pixel at `world_point` (default: the orbit centre)."""
+        _, view, _, h = self._camera()
+        if not self.perspective:
+            return 2.0 * self.distance * tan(radians(self.fovy) * 0.5) / h
+        if world_point is None:
+            depth = self.distance
+        else:
+            x, y, z = world_point
+            depth = -(view[2] * x + view[6] * y + view[10] * z + view[14])
+        return 2.0 * max(depth, 1e-9) * tan(radians(self.fovy) * 0.5) / h
+
+    def set_model(self, model, names=None):
+        """Show `model` (wrapped with the world Capture), reset selection feedback and backplot."""
+        world = Capture()
+        self.model = Collection([world, model])
+        self.world2view = world
+        self.node_names = dict(names or {})
+        self.set_highlight(())
+        del self.plotdata[:]
+        self._bp_uploaded = 0
+        return world
+
+    def set_highlight(self, nodes):
+        """Draw these nodes (and everything inside them) with a highlight tint; () clears it."""
+        _gl33.highlight = frozenset(id(n) for n in nodes)
+
+    def invalidate_gl(self):
+        """
+        Call after the GL context was re-created: mesh nodes still hold buffer ids from the dead
+        context. They are dropped (not deleted) and file meshes are queued for re-upload.
+        Returns the number of meshes re-queued.
+        """
+        count = 0
+        stack = [self.model]
+        seen = set()
+        while stack:
+            node = stack.pop()
+            if node is None or id(node) in seen:
+                continue
+            seen.add(id(node))
+            stack.extend(getattr(node, "parts", None) or ())
+            if hasattr(node, "_vbo_mesh") and hasattr(node, "reload"):
+                node._vbo_mesh = None
+                node._stale_mesh = None
+                if getattr(node, "_filename", None) or getattr(node, "_data", None):
+                    path = None
+                    if getattr(node, "_filename_tmpl", None) is None:
+                        path = getattr(node, "_abs_filename", None)      # survives a changed working directory
+                    try:
+                        node.reload(path, force=True)
+                        count += 1
+                    except Exception:
+                        pass
+        return count
+
+    def _run_hooks(self, hooks, w, h):
+        for fn in list(hooks):
+            try:
+                fn(self, w, h)
+            except Exception:
+                if id(fn) not in self._hook_errors:          # report once, keep rendering
+                    self._hook_errors.add(id(fn))
+                    import traceback
+                    sys.stderr.write("Vismach hook %r failed:\n%s" % (fn, traceback.format_exc()))
+
     def clear_plotters(self):
         """Clears the backplot history on all Plotter nodes in the scene."""
         for p in self._plotters:
@@ -5121,6 +5446,8 @@ class VismachScene(object):
             _render_pass = None
             _stats_fresh = False
 
+        self._run_hooks(self.on_scene_rendered, w, h)
+
         if self.world2view is not None and self.work2view is not None and self.tool2view is not None:
             view2world = invert(self.world2view.t)
             view2work = invert(self.work2view.t)
@@ -5147,6 +5474,8 @@ class VismachScene(object):
         elif hasattr(self.hud, "draw"):
             self.hud.draw()
         self._draw_gizmo(w, h)
+        self._run_hooks(self.on_frame_end, w, h)
+
 
 
 _SCENE_ATTRS = frozenset((
@@ -5189,13 +5518,12 @@ class _GL33Canvas(tkinter.Frame):
         self.bind("<Destroy>", self._on_destroy)
 
         self.bind("<ButtonPress-1>", self._on_btn1_press)
+        self.bind("<Double-Button-1>", self._on_btn1_double)
         self.bind("<B1-Motion>", self._on_btn1_motion)
         self.bind("<ButtonPress-2>", self._on_btn2_press)
         self.bind("<B2-Motion>", self._on_btn2_motion)
         self.bind("<ButtonPress-3>", self._on_btn3_press)
         self.bind("<B3-Motion>", self._on_btn3_motion)
-        self.bind("<Button-4>", lambda e: self._zoom(0.9))
-        self.bind("<Button-5>", lambda e: self._zoom(1.1))
         self.bind("<MouseWheel>", self._on_mousewheel)
         self.bind("<Motion>", self._on_motion)
         self.bind("<Leave>", self._on_leave)
@@ -5407,6 +5735,12 @@ class _GL33Canvas(tkinter.Frame):
         if self.scene.press_pointer(event.x, event.y, reverse=bool(event.state & 0x0001)):
             self.tkRedraw()
 
+    def _on_btn1_double(self, event):
+        self._last_mx, self._last_my = event.x, event.y
+        self.focus_set()
+        if self.scene.double_click_pointer(event.x, event.y):
+            self.tkRedraw()
+
     def _on_btn1_motion(self, event):
         if self.scene.drag_pointer(event.x, event.y):
             self.tkRedraw()
@@ -5436,7 +5770,7 @@ class _GL33Canvas(tkinter.Frame):
 
     def _on_btn3_press(self, event):
         self._last_mx, self._last_my = event.x, event.y
-        if self.scene.click_gizmo(event.x, event.y, reverse=True):
+        if self.scene.right_click_pointer(event.x, event.y):
             self.tkRedraw()
 
     def _on_btn3_motion(self, event):
@@ -5573,6 +5907,18 @@ def main(model, tool, work, size=10, hud=0, rotation_vectors=None, lat=0, lon=0,
     world = Capture()
 
     t.model = Collection([model, world])
+
+    names_by_id = {}
+    try:
+        caller = sys._getframe(1)
+        for scope in (caller.f_globals, caller.f_locals):
+            for k, v in scope.items():
+                if not k.startswith("_") and id(v) not in names_by_id:
+                    names_by_id[id(v)] = k
+    except ValueError:
+        pass
+    t.scene.node_names = names_by_id
+
     t.perspective = True
     t.distance = size * 3
     t.near = size * 0.01
